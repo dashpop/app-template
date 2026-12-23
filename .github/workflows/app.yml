@@ -1,0 +1,1608 @@
+# Builds your app and sends it to the App Store or Google Play. Everything runs here, in your own GitHub account.
+#
+# Your keys are only in the jobs `keys`, `sign`, `store` and `refund`. These never take a file from this repository and run it:
+# every script they use is written in this file. Dashpop can change your game's files, but not this file, and can't read your keys.
+#
+# To start it: Actions → App → Run workflow. "prepared in Studio" takes what you chose in Studio last.
+name: App
+run-name: "${{ inputs.platform == 'prepared in Studio' && 'Prepared in Studio' || format('{0} {1} {2} ({3})', inputs.platform, inputs.goal, inputs.version, inputs.build) }}"
+on:
+  workflow_dispatch:
+    inputs:
+      platform: { description: 'What to do', type: choice, options: [prepared in Studio, android, ios], default: prepared in Studio }
+      goal: { description: 'Without Studio: how far', type: choice, options: [check, try, test, publish, refund], default: check }
+      version: { description: 'Without Studio: the version, like 1.2', type: string }
+      build: { description: 'Without Studio: a number higher than every build before', type: string }
+      order: { description: 'Refund at Google: the order number, GPA.…', type: string }
+permissions: {}
+concurrency: { group: "app-${{ inputs.platform }}", cancel-in-progress: false }
+env:
+  # The only addresses that the keys are used with.
+  GOOGLE_API: https://androidpublisher.googleapis.com
+  GOOGLE_SIGN_IN: https://oauth2.googleapis.com/token
+  APPLE_API: https://api.appstoreconnect.apple.com
+  POLL_SECONDS: '30'
+
+jobs:
+  prepare:
+    name: Read the project
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: { contents: read }
+    outputs:
+      platform: ${{ steps.read.outputs.platform }}
+      goal: ${{ steps.read.outputs.goal }}
+      version: ${{ steps.read.outputs.version }}
+      build: ${{ steps.read.outputs.build }}
+      order: ${{ steps.read.outputs.order }}
+      sells: ${{ steps.read.outputs.sells }}
+      tag: ${{ steps.read.outputs.tag }}
+      sha256: ${{ steps.read.outputs.sha256 }}
+      runner: ${{ steps.read.outputs.runner }}
+      gradle: ${{ steps.read.outputs.gradle }}
+      gradle_sha256: ${{ steps.read.outputs.gradle_sha256 }}
+      xcode: ${{ steps.read.outputs.xcode }}
+      apple_team: ${{ steps.read.outputs.apple_team }}
+      apple_key: ${{ steps.read.outputs.apple_key }}
+      apple_issuer: ${{ steps.read.outputs.apple_issuer }}
+    steps:
+      - name: Get your project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Read the settings
+        id: read
+        env:
+          REF: ${{ github.ref }}
+          PLATFORM: ${{ inputs.platform }}
+          GOAL: ${{ inputs.goal }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+          ORDER: ${{ inputs.order }}
+        run: |
+          stop() { echo "::error title=Read the settings::$1"; exit 1; }
+          from() { jq -r "$1 // \"\"" dashpop.json; }
+          # Everything below comes from outside this file, so each value must look exactly as expected.
+          again='Send the project from Studio again.'
+          like() { local value=${2//[$'\r\n']/ }; [[ "$2" =~ $3 ]] || stop "$1 isn't right: \"${value:0:80}\". $again"; }
+          put() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+          [ "$REF" = refs/heads/main ] || stop 'Start this on the branch "main".'
+          [ -f dashpop.json ] || stop 'Your game is not here yet. Open it in Studio, go to Apps and send the project.'
+          jq -e 'type == "object"' dashpop.json > /dev/null || stop 'The file dashpop.json is damaged. Send the project from Studio again.'
+          if [ -z "$PLATFORM" ] || [ "$PLATFORM" = 'prepared in Studio' ]; then
+            PLATFORM=$(from .next.platform) GOAL=$(from .next.goal) VERSION=$(from .next.version) BUILD=$(from .next.build) ORDER=''
+            [ -n "$PLATFORM" ] || stop 'Nothing is prepared. Open your game in Studio, go to Apps and choose the next step there.'
+          else again='Start it again and look at what you write there.'; fi
+          VERSION=${VERSION:-$(from .version)}
+          if [ -z "$BUILD" ]; then case "$GOAL" in check | try | refund) BUILD=1 ;; *) stop 'Write a build number, higher than every one before.' ;; esac; fi
+          like 'The platform' "$PLATFORM" '^(android|ios)$'
+          like 'The goal' "$GOAL" '^(check|try|test|publish|refund)$'
+          like 'The version' "$VERSION" '^[0-9]{1,4}(\.[0-9]{1,4}){0,2}$'
+          like 'The build number' "$BUILD" '^[1-9][0-9]{0,8}$'
+          [ "$GOAL" != refund ] || [ "$PLATFORM" = android ] || stop 'Apple gives money back itself: reportaproblem.apple.com. Send your player there.'
+          [ "$GOAL" != refund ] || like 'The order number' "$ORDER" '^GPA\.[0-9-]{10,40}(\.\.[0-9]{1,4})?$'
+
+          again='Send the project from Studio again.'
+          bundle=$(from .bundle) tag=$(from .zip.tag) sha256=$(from .zip.sha256)
+          like 'The App ID' "$bundle" '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'
+          like 'The game file' "$tag" '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$'
+          like 'The checksum' "$sha256" '^[0-9a-f]{64}$'
+          team=$(from .apple.team) key=$(from .apple.key) issuer=$(from .apple.issuer)
+          like 'The Apple team' "$team" '^([A-Z0-9]{10})?$'
+          like 'The Key ID' "$key" '^([A-Z0-9]{8,12})?$'
+          like 'The Issuer ID' "$issuer" '^([0-9a-fA-F-]{36})?$'
+
+          # Machines and tools. A new Xcode or Gradle is one line here and a new value in dashpop.json.
+          machine="$(from ".machines.$PLATFORM.runner") $(from ".machines.$PLATFORM.gradle // .machines.$PLATFORM.xcode")"
+          gradle='' gradle_sha256='' xcode=''
+          case "$PLATFORM $machine" in
+            'android ubuntu-24.04 9.6.0' | 'android ubuntu-26.04 9.6.0') gradle=9.6.0 gradle_sha256=bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01 ;;
+            'ios macos-26 26.6') xcode=26.6 ;;
+            'ios xcode-27 27.1' | 'ios xcode-27 27.2') xcode=${machine#* } ;;
+            *) stop "This file does not know \"$machine\" yet. Update your build file: Studio shows how." ;;
+          esac
+          put platform "$PLATFORM"; put goal "$GOAL"; put version "$VERSION"; put build "$BUILD"; put order "$ORDER"
+          put sells "$(jq -r 'if (.items // []) == [] then "no" else "yes" end' dashpop.json)"
+          put tag "$tag"; put sha256 "$sha256"
+          put runner "${machine%% *}"; put gradle "$gradle"; put gradle_sha256 "$gradle_sha256"; put xcode "$xcode"
+          put apple_team "$team"; put apple_key "$key"; put apple_issuer "$issuer"
+          echo "$bundle: $PLATFORM, $GOAL, version $VERSION ($BUILD)"
+      - name: Keep the store page for the next steps
+        if: steps.read.outputs.goal != 'try'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: project
+          path: |
+            dashpop.json
+            store/
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
+
+  # Are your keys there, and do the stores take them? Has the store this build already? Before a machine is paid for.
+  keys:
+    name: Look at your keys
+    needs: prepare
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.goal != 'try'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions: { id-token: write }
+    env: &run
+      PLATFORM: ${{ needs.prepare.outputs.platform }}
+      GOAL: ${{ needs.prepare.outputs.goal }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD: ${{ needs.prepare.outputs.build }}
+      ORDER: ${{ needs.prepare.outputs.order }}
+      SELLS: ${{ needs.prepare.outputs.sells }}
+    outputs:
+      uploaded: ${{ steps.google.outputs.uploaded || steps.apple.outputs.uploaded }}
+    steps:
+      - &tools
+        name: Get ready
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          printf 'TOOLS=%s\nMEMORY=%s\nPROJECT=%s\n' "$RUNNER_TEMP/tools" "$RUNNER_TEMP/memory" "$RUNNER_TEMP/project" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP/tools"
+          cat > shared.mjs <<'END_OF_FILE'
+          // What google.mjs, apple.mjs and report.mjs have in common. Plain Node, no packages: these files stand as text inside
+          // .github/workflows/app.yml and daily.yml, so nothing in the repository can change what runs next to the creator's keys.
+          import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          import { join } from 'node:path';
+          import { fileURLToPath } from 'node:url';
+
+          /** Something the creator can repair: one sentence, and the page where it is done. */
+          export class Problem extends Error {
+            constructor(text, url = null) { super(text); this.url = url; }
+          }
+
+          const env = process.env;
+          export const say = (text) => console.log(text);
+          export const sleep = (seconds) => new Promise(done => setTimeout(done, seconds * 1000));
+          /** GitHub's page of this repository's secrets, and of this run. */
+          export const pages = {
+            secrets: `https://github.com/${env.GITHUB_REPOSITORY ?? ''}/settings/secrets/actions`,
+            run: `https://github.com/${env.GITHUB_REPOSITORY ?? ''}/actions/runs/${env.GITHUB_RUN_ID ?? ''}`,
+          };
+
+          // ---- what the steps of one job tell each other, and Studio at the end ------------------------------------------------
+          const memoryFile = () => join(env.MEMORY, 'memory.json');
+          export const memory = () => existsSync(memoryFile()) ? JSON.parse(readFileSync(memoryFile(), 'utf8')) : {};
+          export function remember(values) {
+            mkdirSync(env.MEMORY, { recursive: true });
+            writeFileSync(memoryFile(), JSON.stringify({ ...memory(), ...values }));
+          }
+          /** Something the store takes only by hand. The run goes on, and Studio and the run's page show it. */
+          export function byHand(code, text, url) {
+            const list = memory().by_hand ?? [];
+            if (!list.some(entry => entry.code === code)) remember({ by_hand: [...list, { code, text, url }] });
+            say(`To do by hand: ${text} ${url}`);
+            if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**To do by hand:** ${text} [Open the page](${url})\n\n`);
+          }
+          export const setOutput = (name, value) => { if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`); };
+
+          /** Runs one step of a file: `node google.mjs upload 'Send the app to Google'`. A failure ends with one plain sentence as the last line. */
+          export function main(address, steps) {
+            if (!process.argv[1] || realpathSync(process.argv[1]) !== realpathSync(fileURLToPath(address))) return;
+            const name = process.argv[2], title = env.STEP ?? process.argv[3] ?? name;
+            if (!Object.hasOwn(steps, name)) { console.error(`Unknown step: ${name}`); process.exitCode = 2; return; }
+            Promise.resolve().then(() => steps[name]()).catch((error) => {
+              const known = error instanceof Problem;
+              if (!known) console.error(error);
+              const text = known ? error.message : 'Something unexpected happened. Run it again; if it stays, the lines above say what the store answered.';
+              const url = known ? error.url : pages.run;
+              remember({ problem: { step: title, text, url } });
+              if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**${text}**${url ? ` [Open the page](${url})` : ''}\n\n`);
+              say(`::error title=${title}::${text}${url ? ` ${url}` : ''}`);
+              process.exitCode = 1;
+            });
+          }
+
+          // ---- the project's settings: data from the repository, so every value is checked before it is used -------------------
+          export function settings() {
+            const folder = env.PROJECT;
+            const file = join(folder, 'dashpop.json');
+            if (!existsSync(file)) throw new Problem('The file dashpop.json is missing. Send the project from Studio again.');
+            const all = JSON.parse(readFileSync(file, 'utf8'));
+            const wrong = (what) => new Problem(`${what} in dashpop.json isn't right. Send the project from Studio again.`);
+            if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(all.bundle ?? '')) throw wrong('The App ID');
+            const site = new URL(all.site_origin);
+            if (site.protocol !== 'https:' && site.hostname !== 'localhost') throw wrong('The address of Dashpop');
+            const items = (all.items ?? []).map((item) => {
+              if (!/^(full|pack[1-3])$/.test(item.id ?? '') || item.product !== `${all.bundle}.${item.id}`) throw wrong('A thing for sale');
+              if (!Number.isSafeInteger(item.usd_cents) || item.usd_cents < 29 || item.usd_cents > 99_999) throw wrong(`The price of "${item.name}"`);
+              return { id: item.id, product: item.product, again: item.kind === 'again', name: String(item.name), text: String(item.text), usd_cents: item.usd_cents };
+            });
+            const textFile = join(folder, 'store/texts.json');
+            return {
+              title: String(all.title), bundle: all.bundle, site: site.origin, items, apple: all.apple ?? null,
+              language: all.languages?.[0] ?? 'en-US', texts: existsSync(textFile) ? JSON.parse(readFileSync(textFile, 'utf8')) : {},
+              version: env.VERSION || null, build: env.BUILD ? Number(env.BUILD) : null,
+            };
+          }
+          /** The store's pictures in their order: { name, bytes, type, sha256, width, height }. */
+          export function pictures() {
+            const folder = join(env.PROJECT, 'store/pictures');
+            const names = existsSync(folder) ? readdirSync(folder) : [];
+            const read = (name) => {
+              const bytes = readFileSync(join(folder, name));
+              return { name, bytes, type: bytes[0] === 0x89 ? 'image/png' : 'image/jpeg', sha256: createHash('sha256').update(bytes).digest('hex'), ...sizeOf(bytes, name) };
+            };
+            const number = (name) => Number(/\d+/.exec(name)[0]);
+            const one = (pattern) => { const name = names.find(entry => pattern.test(entry)); return name ? read(name) : null; };
+            return {
+              phone: names.filter(name => /^phone-\d{1,2}\.(jpg|png)$/.test(name)).sort((a, b) => number(a) - number(b)).map(read),
+              wide: one(/^wide\.(jpg|png)$/), icon: one(/^icon-512\.png$/),
+            };
+          }
+          function sizeOf(bytes, name) {
+            if (bytes.readUInt32BE(0) === 0x89504e47) return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+            if (bytes.readUInt16BE(0) === 0xffd8) {
+              for (let at = 2; at < bytes.length - 9;) {
+                if (bytes[at] !== 0xff) break;
+                const mark = bytes[at + 1];
+                if (mark >= 0xc0 && mark <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(mark)) return { width: bytes.readUInt16BE(at + 7), height: bytes.readUInt16BE(at + 5) };
+                at += 2 + bytes.readUInt16BE(at + 2);
+              }
+            }
+            throw new Problem(`The picture ${name} can't be read. Add it again in Studio.`);
+          }
+          /** At most `most` bytes, cut at a comma: Apple counts the keywords in bytes. */
+          export function keywordsWithin(text, most) {
+            const words = text.split(',').map(word => word.trim()).filter(Boolean);
+            while (Buffer.byteLength(words.join(',')) > most) words.pop();
+            return words.join(',');
+          }
+
+          // ---- calls to the stores --------------------------------------------------------------------------------------------
+          /**
+           * One call. Reading and replacing is tried again after a network failure or a busy server; creating only when the server
+           * said that it did nothing (429), because a second try could make a second one.
+           */
+          export async function call(url, { method = 'GET', headers = {}, json, body, minutes = 2 } = {}) {
+            const pace = Number(env.POLL_SECONDS ?? 30) / 15;
+            const repeatable = method !== 'POST';
+            for (let turn = 1; ; turn++) {
+              let answer;
+              try {
+                answer = await fetch(url, {
+                  method, signal: AbortSignal.timeout(minutes * 60_000),
+                  headers: { ...(json ? { 'content-type': 'application/json' } : {}), ...headers },
+                  body: json ? JSON.stringify(json) : body,
+                });
+              } catch (error) {
+                if (repeatable && turn < 4) { await sleep(pace * turn ** 2); continue; }
+                throw new Problem(`${new URL(url).hostname} didn't answer. Run it again in a few minutes.`, pages.run);
+              }
+              if (turn < 4 && (answer.status === 429 || (repeatable && answer.status >= 500))) {
+                await answer.arrayBuffer();
+                await sleep(Math.min(Number(answer.headers.get('retry-after')) || pace * turn ** 2 * 2, 60));
+                continue;
+              }
+              const text = await answer.text();
+              let data = null;
+              try { data = text ? JSON.parse(text) : null; } catch { /* not JSON: `text` says it */ }
+              return { ok: answer.ok, status: answer.status, data, text };
+            }
+          }
+          END_OF_FILE
+          cat > google.mjs <<'END_OF_FILE'
+          // Google Play, with the creator's own key. `node google.mjs {step}`; the steps are at the end. Each can be repeated: it asks
+          // first what Google has and sends only what is different.
+          // Google's documents: https://developers.google.com/android-publisher/api-ref/rest
+          import { createSign } from 'node:crypto';
+          import { existsSync, readFileSync, statSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { Problem, byHand, call, main, memory, pages, pictures, remember, say, setOutput, settings } from './shared.mjs';
+
+          const CONSOLE = 'https://play.google.com/console';
+          const HELP = 'https://support.google.com/googleplay/android-developer/answer';
+          const DAY = 86_400_000;
+          const TRACKS = ['production', 'beta', 'alpha', 'internal', 'qa'];   // the internal test is `qa` in Google's document and `internal` in most tools
+
+          const FIRST_FILE = 'Google takes the very first file only by hand: download "app.aab" from this page, then in the Play Console open Test and release → Testing → Internal testing → Create new release and add the file. After that, run this again.';
+          /** What Google answers, in words for the creator. The last rule is Google's own sentence. */
+          const REFUSALS = [
+            [/androidpublisher.*(not been used|disabled)|SERVICE_DISABLED/i, 'Switch on the "Google Play Android Developer API" in your Google Cloud project.', 'https://console.cloud.google.com/apis/library/androidpublisher.googleapis.com'],
+            [/package not found|applicationNotFound/i, FIRST_FILE, () => pages.run],
+            [/wrong key|signed with the wrong|certificate/i, 'This file is signed with another upload key than your first one. In the Play Console, ask for a reset of the upload key.', `${HELP}/9842756`],
+            [/higher version code|version code .* (lower|greater)/i, 'Google already has a newer build. Make a new version in Studio.', CONSOLE],
+            [/payments? profile|merchant/i, 'To sell something, first set up your payments profile in the Play Console: Settings → Payments profile.', `${HELP}/7161426`],
+            [/BILLING permission/i, 'Google wants the app itself before the things for sale. Run "test" first, then again.', CONSOLE],
+            [/production access|closed test/i, 'Google wants a closed test first: 12 people for 14 days. Then ask for production access on the dashboard of your app.', `${HELP}/14151465`],
+            [/target(ing)? (sdk|api)/i, 'Google wants a newer Android version in the build. Update the build file of your repository.', 'https://developer.android.com/google/play/requirements/target-sdk'],
+            [/privacy policy/i, 'Add your privacy page in the Play Console: Policy and programs → App content.', CONSOLE],
+            [/data safety/i, 'Fill in "Data safety" in the Play Console: Policy and programs → App content.', CONSOLE],
+            [/content rating/i, 'Answer the questions for the age rating in the Play Console: Policy and programs → App content.', CONSOLE],
+            [/countr(y|ies)|region/i, 'Choose the countries of your app in the Play Console: Test and release → Production → Countries / regions.', CONSOLE],
+          ];
+          const reasonsOf = (answer) => {
+            const error = answer.data?.error ?? {};
+            return [error.message, error.status, ...(error.details ?? []).map(entry => entry.reason), ...(error.errors ?? []).map(entry => entry.reason)].filter(Boolean).join(' · ')
+              || answer.text.slice(0, 400) || `status ${answer.status}`;
+          };
+          function refused(answer, doing) {
+            const reasons = reasonsOf(answer);
+            say(`Google's answer to "${doing}": ${answer.status} ${reasons}`);
+            const rule = REFUSALS.find(([pattern]) => pattern.test(reasons));
+            if (rule) return new Problem(rule[1], typeof rule[2] === 'function' ? rule[2]() : rule[2]);
+            if (answer.status === 401) return new Problem('Google does not accept the key in GOOGLE_PLAY_KEY. Make a new one and replace the secret.', pages.secrets);
+            if (answer.status === 403) return new Problem(`Your key may not do this yet: ${doing}. In the Play Console under Users and permissions, give ${key().client_email} the rights that Studio lists.`, `${CONSOLE}/users-and-permissions`);
+            return new Problem(`Google said no to "${doing}": ${String(answer.data?.error?.message ?? reasons).slice(0, 300)}`, CONSOLE);
+          }
+
+          // ---- the key ----------------------------------------------------------------------------------------------------------
+          function key() {
+            const text = process.env.GOOGLE_PLAY_KEY?.trim();
+            if (!text) throw new Problem('The secret GOOGLE_PLAY_KEY is missing. Add it on this page.', pages.secrets);
+            let value = null;
+            try { value = JSON.parse(text); } catch { /* said below */ }
+            if (value?.type !== 'service_account' || !value.client_email || !value.private_key) {
+              throw new Problem('GOOGLE_PLAY_KEY must be the whole JSON file from Google, from the first { to the last }. Paste it again.', pages.secrets);
+            }
+            return value;
+          }
+          let signedIn = null;
+          /** Google's short pass for this key. The address is fixed here and not read from the key's own file. */
+          async function token() {
+            if (signedIn && signedIn.until > Date.now()) return signedIn.token;
+            const { client_email, private_key, private_key_id } = key(), now = Math.floor(Date.now() / 1000);
+            const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+            const body = `${part({ alg: 'RS256', typ: 'JWT', kid: private_key_id })}.${part({
+              iss: client_email, scope: 'https://www.googleapis.com/auth/androidpublisher', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 })}`;
+            let signature;
+            try { signature = createSign('RSA-SHA256').update(body).sign(private_key).toString('base64url'); }
+            catch { throw new Problem('GOOGLE_PLAY_KEY is damaged. Paste the whole JSON file from Google again.', pages.secrets); }
+            const answer = await call(process.env.GOOGLE_SIGN_IN, {
+              method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${body}.${signature}` }).toString(),
+            });
+            if (!answer.ok) {
+              say(`Google's answer to the key: ${answer.status} ${answer.data?.error ?? ''} ${answer.data?.error_description ?? ''}`);
+              throw new Problem('Google does not know this key any more. Make a new one in Google Cloud under Service accounts → Keys and replace GOOGLE_PLAY_KEY.', pages.secrets);
+            }
+            signedIn = { token: answer.data.access_token, until: Date.now() + 45 * 60_000 };
+            return signedIn.token;
+          }
+
+          const project = settings;
+          const base = () => `${process.env.GOOGLE_API}/androidpublisher/v3/applications/${project().bundle}`;
+          async function ask(method, path, { doing, json, upload, fine = [] } = {}) {
+            const address = upload ? `${process.env.GOOGLE_API}/upload/androidpublisher/v3/applications/${project().bundle}${path}?uploadType=media` : `${base()}${path}`;
+            const answer = await call(address, {
+              method, json, minutes: upload ? 15 : 2,
+              headers: { authorization: `Bearer ${await token()}`, ...(upload ? { 'content-type': upload.type } : {}) }, body: upload?.bytes,
+            });
+            if (!answer.ok && !fine.includes(answer.status)) throw refused(answer, doing);
+            return answer;
+          }
+
+          // ---- one release = one edit -------------------------------------------------------------------------------------------
+          const openEdit = async () => (await ask('POST', '/edits', { doing: 'start a change', json: {} })).data.id;
+          const dropEdit = (edit) => ask('DELETE', `/edits/${edit}`, { fine: [400, 404] });
+          const DRAFT = Symbol('draft');
+          /** Makes the edit real. An app that Google still calls a draft takes only draft releases: then the caller does it again as one. */
+          async function commit(edit, doing) {
+            let answer = await ask('POST', `/edits/${edit}:commit`, { fine: [400, 403, 409] });
+            if (!answer.ok && /changesNotSentForReview/i.test(reasonsOf(answer))) {
+              answer = await ask('POST', `/edits/${edit}:commit?changesNotSentForReview=true`, { doing });
+              byHand('send_review', 'Google wants you to send this yourself: Play Console → Publishing overview → Send for review.', CONSOLE);
+            }
+            if (!answer.ok && /draft app|status draft/i.test(reasonsOf(answer))) return DRAFT;
+            if (!answer.ok) throw refused(answer, doing);
+            return null;
+          }
+          /** `change(edit, status)` answers whether it changed anything. `open` is an edit that an earlier step began. */
+          async function inOneEdit(doing, change, open = null) {
+            for (const status of ['completed', 'draft']) {
+              const edit = (status === 'completed' && open) || await openEdit();
+              if (!await change(edit, status)) { await dropEdit(edit); return false; }
+              if (await commit(edit, doing) !== DRAFT) return status;
+              say('Google still calls this app a draft, so the release goes in as a draft.');
+              await dropEdit(edit);
+            }
+            throw new Problem('Google does not take a release yet. Finish the list "Set up your app" on the dashboard of your app.', CONSOLE);
+          }
+          const releasesOf = async (edit, track) => (await ask('GET', `/edits/${edit}/tracks/${track}`, { doing: 'read the releases', fine: [404] })).data?.releases ?? [];
+          /** It went in as a draft once. Google may take it now, so it is tried again. */
+          const waitsAsDraft = (release, wanted) => release.status === 'draft' && wanted === 'completed';
+          const holds = (release, build) => (release.versionCodes ?? []).map(Number).includes(build);
+          async function language(edit) {
+            const details = (await ask('GET', `/edits/${edit}/details`, { doing: 'read the app', fine: [404] })).data ?? {};
+            return { details, language: details.defaultLanguage || project().language };
+          }
+
+          // ---- upload and internal test -----------------------------------------------------------------------------------------
+          async function upload() {
+            const { version, build } = project();
+            const known = await ask('GET', '/tracks/production/releases', { fine: [404] });
+            if (!known.ok) {
+              // Google's documents say that the first file goes in by hand; some accounts take it here. So: try, and say it only then.
+              const first = await ask('POST', '/edits', { json: {}, fine: [404] });
+              if (!first.ok) {
+                byHand('first_upload', FIRST_FILE, pages.run);
+                throw refused(first, 'take the first file');
+              }
+            }
+            const file = process.env.APP_FILE;
+            let track = 'internal';
+            const status = await inOneEdit('put the app into the internal test', async (edit, wanted) => {
+              let changed = false;
+              const bundles = (await ask('GET', `/edits/${edit}/bundles`, { doing: 'read the uploaded files' })).data?.bundles ?? [];
+              if (!bundles.some(bundle => bundle.versionCode === build)) {
+                if (!file || !existsSync(file)) throw new Problem(`Google does not have build ${build} any more. Make a new version in Studio.`, CONSOLE);
+                say(`Sending ${Math.round(statSync(file).size / 1e6)} MB`);
+                const answer = await ask('POST', `/edits/${edit}/bundles`, { upload: { bytes: readFileSync(file), type: 'application/octet-stream' }, doing: 'take the app', fine: [400, 403] });
+                if (answer.ok && answer.data.versionCode !== build) throw new Problem(`The file says build ${answer.data.versionCode}, not ${build}. Build it again.`, pages.run);
+                if (!answer.ok && !/already been used/i.test(reasonsOf(answer))) throw refused(answer, 'take the app');
+                changed = answer.ok;
+              }
+              const tracks = (await ask('GET', `/edits/${edit}/tracks`, { doing: 'read the tests' })).data?.tracks ?? [];
+              track = ['internal', 'qa'].find(name => tracks.some(entry => entry.track === name)) ?? 'internal';
+              const now = tracks.find(entry => entry.track === track)?.releases?.find(release => holds(release, build));
+              if (now && !waitsAsDraft(now, wanted)) return changed;
+              await ask('PUT', `/edits/${edit}/tracks/${track}`, { doing: 'put the app into the internal test', json: { track, releases: [{ name: version, versionCodes: [String(build)], status: wanted }] } });
+              return true;
+            });
+            if (!status) say(`Build ${build} is already in the internal test.`);
+            const edit = await openEdit();
+            const draft = (await releasesOf(edit, track)).some(release => holds(release, build) && release.status === 'draft');
+            await dropEdit(edit);
+            if (draft) byHand('start_test', 'Start the test yourself this once: Play Console → Test and release → Testing → Internal testing → open the draft → Next → Save and publish.', CONSOLE);
+          }
+
+          // ---- things for sale --------------------------------------------------------------------------------------------------
+          const money = (cents) => ({ currencyCode: 'USD', units: String(Math.floor(cents / 100)), nanos: cents % 100 * 10_000_000 });
+          const sameMoney = (one, other) => one?.currencyCode === other.currencyCode && Number(one.units ?? 0) === Number(other.units) && Number(one.nanos ?? 0) === other.nanos;
+          /** Not for sale there: games need a licence of the state. */
+          const LEFT_OUT = ['CN', 'VN'];
+          async function items() {
+            const { items: list, bundle } = project();
+            if (!list.length) { say('This game sells nothing.'); return; }
+            const edit = await openEdit();
+            const { language: spoken } = await language(edit);
+            await dropEdit(edit);
+            for (const item of list) {
+              const old = await ask('GET', `/onetimeproducts/${item.product}`, { doing: 'read the things for sale', fine: [404] });
+              const product = old.ok ? old.data : { packageName: bundle, productId: item.product, listings: [], purchaseOptions: [] };
+              let option = product.purchaseOptions?.find(entry => entry.buyOption);
+              const price = money(item.usd_cents), listing = { languageCode: spoken, title: item.name.slice(0, 55), description: item.text.slice(0, 200) };
+              const text = product.listings?.find(entry => entry.languageCode === spoken);
+              const samePrice = sameMoney(option?.regionalPricingAndAvailabilityConfigs?.find(entry => entry.regionCode === 'US')?.price, price);
+              if (!samePrice || text?.title !== listing.title || text?.description !== listing.description) {
+                let regions = old.data?.regionsVersion?.version;
+                if (!samePrice || !regions) {
+                  const world = (await ask('POST', '/pricing:convertRegionPrices', { doing: 'work out the prices of all countries', json: { price } })).data;
+                  regions = world.regionVersion.version;
+                  option = {
+                    purchaseOptionId: option?.purchaseOptionId ?? 'buy', buyOption: option?.buyOption ?? { legacyCompatible: true, multiQuantityEnabled: false },
+                    regionalPricingAndAvailabilityConfigs: Object.values(world.convertedRegionPrices).filter(entry => !LEFT_OUT.includes(entry.regionCode))
+                      .map(entry => ({ regionCode: entry.regionCode, price: entry.regionCode === 'US' ? price : entry.price, availability: 'AVAILABLE' })),
+                    newRegionsConfig: { usdPrice: world.convertedOtherRegionsPrice.usdPrice, eurPrice: world.convertedOtherRegionsPrice.eurPrice, availability: 'AVAILABLE' },
+                  };
+                }
+                const saved = await ask('PATCH', `/onetimeproducts/${item.product}?allowMissing=true&updateMask=listings,purchaseOptions&regionsVersion.version=${encodeURIComponent(regions)}`, {
+                  doing: `save "${item.name}"`, json: {
+                    packageName: bundle, productId: item.product,
+                    listings: [...(product.listings ?? []).filter(entry => entry.languageCode !== spoken), listing],
+                    purchaseOptions: [...(product.purchaseOptions ?? []).filter(entry => entry.purchaseOptionId !== option.purchaseOptionId), option],
+                  } });
+                option = saved.data.purchaseOptions.find(entry => entry.purchaseOptionId === option.purchaseOptionId);
+                say(`${old.ok ? 'Changed' : 'New'}: ${item.name}, $${(item.usd_cents / 100).toFixed(2)}`);
+              } else say(`Unchanged: ${item.name}`);
+              if (option.state !== 'ACTIVE') {
+                await ask('POST', `/oneTimeProducts/${item.product}/purchaseOptions:batchUpdateStates`, { doing: `start selling "${item.name}"`, json: {
+                  requests: [{ activatePurchaseOptionRequest: { packageName: bundle, productId: item.product, purchaseOptionId: option.purchaseOptionId } }] } });
+                say(`On sale: ${item.name}`);
+              }
+            }
+          }
+
+          // ---- data safety ------------------------------------------------------------------------------------------------------
+          /**
+           * Google's form as its CSV: https://support.google.com/googleplay/android-developer/answer/10787469. The answers say what the page
+           * inside the app and Dashpop's servers do: the progress, an e-mail address when somebody signs in, and what was bought.
+           * A file `store/data-safety.csv` in the repository (exported from the Play Console) wins over this.
+           */
+          export function dataSafety(sells) {
+            const GROUPS = {
+              PERSONAL: 'NAME EMAIL USER_ACCOUNT ADDRESS PHONE RACE_ETHNICITY POLITICAL_RELIGIOUS SEXUAL_ORIENTATION_GENDER_IDENTITY OTHER_PERSONAL',
+              FINANCIAL: 'PURCHASE_HISTORY CREDIT_SCORE CREDIT_DEBIT_BANK_ACCOUNT_NUMBER OTHER', LOCATION: 'APPROX_LOCATION PRECISE_LOCATION',
+              SEARCH_AND_BROWSING: 'WEB_BROWSING_HISTORY', EMAIL_AND_TEXT: 'EMAILS SMS_CALL_LOG OTHER_MESSAGES', PHOTOS_AND_VIDEOS: 'PHOTOS VIDEOS', AUDIO: 'AUDIO MUSIC OTHER_AUDIO',
+              HEALTH_AND_FITNESS: 'HEALTH FITNESS', CONTACTS: 'CONTACTS', CALENDAR: 'CALENDAR', APP_PERFORMANCE: 'CRASH_LOGS PERFORMANCE_DIAGNOSTICS OTHER_PERFORMANCE',
+              FILES_AND_DOCS: 'FILES_AND_DOCS', APP_ACTIVITY: 'USER_INTERACTION IN_APP_SEARCH_HISTORY APPS_ON_DEVICE USER_GENERATED_CONTENT OTHER_APP_ACTIVITY', IDENTIFIERS: 'DEVICE_ID',
+            };
+            const PURPOSES = 'APP_FUNCTIONALITY ANALYTICS DEVELOPER_COMMUNICATIONS FRAUD_PREVENTION_SECURITY ADVERTISING PERSONALIZATION ACCOUNT_MANAGEMENT'.split(' ');
+            const collected = {   // the player can say no: without signing in, progress and purchases stay on the phone and at Google
+              EMAIL: ['ACCOUNT_MANAGEMENT'], USER_ACCOUNT: ['APP_FUNCTIONALITY', 'ACCOUNT_MANAGEMENT'], OTHER_APP_ACTIVITY: ['APP_FUNCTIONALITY'],
+              ...(sells ? { PURCHASE_HISTORY: ['APP_FUNCTIONALITY'] } : {}),
+            };
+            const yes = (value) => value ? 'TRUE' : '';
+            const rows = [['PSL_DATA_COLLECTION_COLLECTS_PERSONAL_DATA', '', 'TRUE', 'REQUIRED'], ['PSL_DATA_COLLECTION_ENCRYPTED_IN_TRANSIT', '', 'TRUE', 'MAYBE_REQUIRED'],
+              ['PSL_DATA_COLLECTION_USER_REQUEST_DELETE', '', 'TRUE', 'MAYBE_REQUIRED']];
+            for (const [group, kinds] of Object.entries(GROUPS)) for (const kind of kinds.split(' ')) rows.push([`PSL_DATA_TYPES_${group}`, `PSL_${kind}`, yes(collected[kind]), 'MULTIPLE_CHOICE']);
+            for (const kind of Object.values(GROUPS).flatMap(kinds => kinds.split(' '))) {
+              const why = collected[kind], question = `PSL_DATA_USAGE_RESPONSES:PSL_${kind}:`;
+              rows.push([`${question}PSL_DATA_USAGE_COLLECTION_AND_SHARING`, 'PSL_DATA_USAGE_ONLY_COLLECTED', yes(why), 'MULTIPLE_CHOICE'],
+                [`${question}PSL_DATA_USAGE_COLLECTION_AND_SHARING`, 'PSL_DATA_USAGE_ONLY_SHARED', '', 'MULTIPLE_CHOICE'],
+                [`${question}PSL_DATA_USAGE_EPHEMERAL`, '', why ? 'FALSE' : '', 'MAYBE_REQUIRED'],
+                [`${question}DATA_USAGE_USER_CONTROL`, 'PSL_DATA_USAGE_USER_CONTROL_OPTIONAL', yes(why), 'SINGLE_CHOICE'],
+                [`${question}DATA_USAGE_USER_CONTROL`, 'PSL_DATA_USAGE_USER_CONTROL_REQUIRED', '', 'SINGLE_CHOICE'],
+                ...PURPOSES.map(purpose => [`${question}DATA_USAGE_COLLECTION_PURPOSE`, `PSL_${purpose}`, yes(why?.includes(purpose)), 'MULTIPLE_CHOICE']),
+                ...PURPOSES.map(purpose => [`${question}DATA_USAGE_SHARING_PURPOSE`, `PSL_${purpose}`, '', 'MULTIPLE_CHOICE']));
+            }
+            return [['Question ID (machine readable)', 'Response ID (machine readable)', 'Response value', 'Answer requirement', 'Human-friendly question label'], ...rows.map(row => [...row, ''])]
+              .map(row => row.join(',')).join('\n') + '\n';
+          }
+          async function privacy() {
+            const own = join(process.env.PROJECT, 'store/data-safety.csv');
+            const before = (await ask('GET', '/tracks/production/releases', { doing: 'read the releases', fine: [404] })).data?.releases ?? [];
+            if (!existsSync(own) && before.length) { say('Answered with an earlier version. Change it in the Play Console under App content → Data safety.'); return; }
+            const answer = await ask('POST', '/dataSafety', { json: { safetyLabels: existsSync(own) ? readFileSync(own, 'utf8') : dataSafety(project().items.length > 0) }, fine: [400, 403] });
+            if (answer.ok) say('The answers are in the Play Console under App content → Data safety. Please read them once.');
+            else {
+              say(`Google's answer: ${answer.status} ${reasonsOf(answer)}`);
+              byHand('data_safety', 'Fill in "Data safety" in the Play Console: Policy and programs → App content.', CONSOLE);
+            }
+          }
+
+          // ---- store page and the public release --------------------------------------------------------------------------------
+          /** Texts and pictures. Answers whether something was different. */
+          async function storePage(edit) {
+            const { texts, title } = project();
+            const { details, language: spoken } = await language(edit);
+            let changed = false;
+            const contact = { defaultLanguage: spoken, contactEmail: texts.support_email || details.contactEmail, contactWebsite: texts.support_url || details.contactWebsite };
+            if (Object.entries(contact).some(([name, value]) => (value ?? '') !== (details[name] ?? ''))) {
+              await ask('PATCH', `/edits/${edit}/details`, { doing: 'save the contact', json: contact }); changed = true;
+            }
+            const listing = { language: spoken, title: texts.name || title, shortDescription: texts.short, fullDescription: texts.description };
+            if (!listing.shortDescription || !listing.fullDescription) throw new Problem('The store page needs a short text and a description. Write them in Studio under "Store page" and send the project again.');
+            const old = (await ask('GET', `/edits/${edit}/listings/${spoken}`, { doing: 'read the store page', fine: [404] })).data ?? {};
+            if (['title', 'shortDescription', 'fullDescription'].some(name => old[name] !== listing[name])) {
+              await ask('PUT', `/edits/${edit}/listings/${spoken}`, { doing: 'save the texts of the store page', json: { ...(old.video ? { video: old.video } : {}), ...listing } });
+              say('Texts: changed'); changed = true;
+            } else say('Texts: unchanged');
+            const own = pictures();
+            for (const [kind, list, least, what] of [['icon', own.icon ? [own.icon] : [], 1, 'an icon'], ['featureGraphic', own.wide ? [own.wide] : [], 1, 'a wide picture (1024 × 500)'], ['phoneScreenshots', own.phone.slice(0, 8), 2, 'at least two pictures of the game']]) {
+              const place = `/edits/${edit}/listings/${spoken}/${kind}`;
+              const there = (await ask('GET', place, { doing: 'read the pictures', fine: [404] })).data?.images ?? [];
+              if (!list.length && there.length >= least) continue;          // added by hand in the Play Console
+              if (list.length < least) throw new Problem(`The store page needs ${what}. Add it in Studio under "Store page" and send the project again.`);
+              if (list.length === there.length && list.every((picture, index) => picture.sha256 === there[index].sha256)) { say(`Pictures (${kind}): unchanged`); continue; }
+              if (there.length) await ask('DELETE', place, { doing: 'replace the pictures' });
+              for (const picture of list) await ask('POST', place, { doing: `add the picture ${picture.name}`, upload: { bytes: picture.bytes, type: picture.type } });
+              say(`Pictures (${kind}): ${list.length} sent`); changed = true;
+            }
+            return changed;
+          }
+          /** Begins the release's edit with its page. Nobody sees it before `send` ends the same edit. */
+          async function page() {
+            const edit = await openEdit();
+            remember({ edit: { id: edit, changed: await storePage(edit) } });
+          }
+          async function send() {
+            const { version, build, texts } = project();
+            const begun = memory().edit;
+            const open = begun && (await ask('GET', `/edits/${begun.id}`, { fine: [400, 404] })).ok ? begun.id : null;
+            let there = null;
+            const status = await inOneEdit('send the app for review', async (edit, wanted) => {
+              let changed = await storePage(edit) || (edit === open && begun.changed);
+              const { language: spoken } = await language(edit);
+              const now = await releasesOf(edit, 'production');
+              const newest = Math.max(0, ...now.flatMap(release => (release.versionCodes ?? []).map(Number)));
+              if (newest > build) throw new Problem(`Google already has build ${newest}, which is newer than ${build}. Make a new version in Studio.`, CONSOLE);
+              const places = await ask('GET', `/edits/${edit}/countryAvailability/production`, { fine: [400, 403, 404] });
+              if (places.ok && !places.data?.countries?.length && !places.data?.restOfWorld) {
+                byHand('countries', 'Choose the countries of your app, without Vietnam (games need a licence there): Play Console → Test and release → Production → Countries / regions.', CONSOLE);
+              }
+              there = now.find(release => holds(release, build)) ?? null;
+              if (!there || waitsAsDraft(there, wanted)) {
+                await ask('PUT', `/edits/${edit}/tracks/production`, { doing: 'put the app into the store', json: { track: 'production', releases: [{
+                  name: version, versionCodes: [String(build)], status: wanted, ...(texts.news ? { releaseNotes: [{ language: spoken, text: texts.news.slice(0, 500) }] } : {}) }] } });
+                changed = true;
+              }
+              return changed;
+            }, open);
+            if (status === 'draft' || (!status && there?.status === 'draft')) {
+              byHand('send_review', 'Your app is ready in the Play Console as a draft. Open it there: Test and release → Production → the draft → Next → Send for review.', CONSOLE);
+            } else if (!status) say(`Version ${version} (${build}) was already sent. Nothing changed.`);
+            else if (!memory().by_hand?.some(entry => entry.code === 'send_review')) say(`Version ${version} (${build}) is on its way to Google's review.`);
+          }
+
+          // ---- looking ----------------------------------------------------------------------------------------------------------
+          /** What the tracks hold. No edit: an edit would throw away one that another run has open. */
+          async function tracks() {
+            const list = [];
+            for (const track of TRACKS) {
+              const answer = await ask('GET', `/tracks/${track}/releases`, { doing: 'read how far your app is', fine: track === 'production' ? [404] : [400, 404] });
+              if (!answer.ok && track === 'production') break;   // Google doesn't know the app before its first file
+              for (const release of answer.data?.releases ?? []) list.push({
+                track, name: release.releaseName ?? null, state: (release.releaseLifecycleState ?? '').replace('RELEASE_LIFECYCLE_STATE_', ''), builds: (release.activeArtifacts ?? []).map(entry => entry.versionCode) });
+            }
+            return list;
+          }
+          async function app() {
+            const answer = await ask('GET', '/tracks/production/releases', { doing: 'see your app', fine: [404] });
+            if (answer.ok) { say('Found.'); return; }
+            say(`Google's answer: ${reasonsOf(answer)}`);
+            if (['test', 'publish'].includes(process.env.GOAL)) { say('Google knows a new app only after its first file. We build it now.'); return; }
+            throw new Problem(`Google does not know the app ${project().bundle} yet. Create it in the Play Console with exactly this App ID. If you did that already, go on with "Build": Google knows it after the first file.`, `${CONSOLE}/create-new-app`);
+          }
+          /** Is this build at Google already? Then it isn't built again, and what goes out is what was tested. */
+          async function find() {
+            const { build } = project();
+            const answer = await ask('GET', '/tracks/production/releases', { fine: [404] });
+            const there = answer.ok && (await tracks()).some(release => release.builds.includes(build));
+            say(there ? `Build ${build} is there. It isn't built again.` : `Build ${build} is new.`);
+            setOutput('uploaded', there ? 'yes' : 'no');
+          }
+          async function state() {
+            const best = new Map();
+            const RANK = ['live', 'in_review', 'rejected', 'in_test'];
+            for (const release of await tracks()) {
+              const open = release.track === 'production', bound = { build: null, version: /^\d+(\.\d+){0,2}$/.test(release.name ?? '') ? release.name : null };
+              if (open && release.state === 'APPROVED_NOT_PUBLISHED') byHand('publish_approved', 'Google has approved your app. Press "Publish" in the Play Console: Publishing overview.', CONSOLE);
+              if (open && release.state === 'NOT_SENT_FOR_REVIEW') byHand('send_review', 'Your app waits for you: Play Console → Publishing overview → Send for review.', CONSOLE);
+              const found = !open && release.state === 'PUBLISHED' ? 'in_test'
+                : { IN_REVIEW: 'in_review', APPROVED_NOT_PUBLISHED: 'in_review', NOT_APPROVED: 'rejected', PUBLISHED: 'live' }[open ? release.state : ''];
+              if (!found) continue;
+              for (const build of release.builds) {
+                const entry = { ...bound, build, state: found, url: found === 'live' ? `https://play.google.com/store/apps/details?id=${project().bundle}` : CONSOLE };
+                if (!best.has(build) || RANK.indexOf(found) < RANK.indexOf(best.get(build).state)) best.set(build, entry);
+              }
+            }
+            const builds = [...best.values()];
+            for (const entry of builds) say(`${entry.version ?? '?'} (${entry.build}): ${entry.state}`);
+            if (!builds.length) say('Nothing is in a test or in the store yet.');
+            remember({ asked: true, builds });
+          }
+
+          // ---- money given back -------------------------------------------------------------------------------------------------
+          /** Everything Google took back in the last 30 days, always all of it: a run that was missed heals itself. */
+          async function voided() {
+            const list = [];
+            for (let next = null; ;) {
+              const query = new URLSearchParams({ startTime: String(Date.now() - 30 * DAY + 60_000), maxResults: '1000', type: '0', includeQuantityBasedPartialRefund: 'true', ...(next ? { token: next } : {}) });
+              const { ok, data } = await ask('GET', `/purchases/voidedpurchases?${query}`, { doing: 'read the refunds', fine: [404] });
+              if (!ok) { say('Google does not know the app before its first file.'); return; }
+              list.push(...(data?.voidedPurchases ?? []));
+              next = data?.tokenPagination?.nextPageToken;
+              if (!next || list.length > 5000) break;
+            }
+            say(`${list.length} given back in the last 30 days.`);
+            remember({ voided: [...(memory().voided ?? []), ...list] });
+          }
+          async function refund() {
+            const order = process.env.ORDER ?? '';
+            if (!/^GPA\.[0-9-]{10,40}(\.\.\d+)?$/.test(order)) throw new Problem('Write the order number as Google shows it: GPA.1234-5678-9012-34567.', `${CONSOLE}/orders`);
+            const read = async () => ask('GET', `/orders/${order}`, { doing: 'read this order', fine: [404] });
+            let found = await read();
+            if (!found.ok) throw new Problem(`Google does not know the order ${order} for this app.`, `${CONSOLE}/orders`);
+            const done = (state) => ['REFUNDED', 'PENDING_REFUND', 'CANCELED'].includes(state);
+            if (done(found.data.state)) say('This order was already given back. Nothing changed.');
+            else {
+              await ask('POST', `/orders/${order}:refund?revoke=true`, { doing: 'give the money back' });
+              found = await read();
+              say('The money goes back, and the player loses what they bought.');
+            }
+            // Google's own list can take a while, so the player's account hears it from this run.
+            if (done(found.data.state)) remember({ voided: [{ orderId: order, purchaseToken: found.data.purchaseToken, voidedTimeMillis: String(Date.parse(found.data.lastEventTime) || Date.now()), voidedSource: 1, voidedReason: 0 }] });
+          }
+          /** Which of these purchases are only tests? A test buyer's purchase looks real on the phone. */
+          export async function testPurchases(tokens) {
+            const checked = [], tests = [];
+            for (const purchase of tokens) {
+              const answer = await ask('GET', `/purchases/productsv2/tokens/${encodeURIComponent(purchase)}`, { doing: 'look at a purchase', fine: [400, 404, 410] });
+              if (!answer.ok) continue;
+              checked.push(purchase);
+              if (answer.data.testPurchaseContext) tests.push(purchase);
+            }
+            return { checked, tests };
+          }
+
+          main(import.meta.url, {
+            'key-there': () => { say(`The key of ${key().client_email} is there.`); }, key: async () => { await token(); say('Accepted.'); },
+            app, find, upload, items, privacy, page, send, state, voided, refund,
+          });
+          END_OF_FILE
+          cat > apple.mjs <<'END_OF_FILE'
+          // App Store Connect, with the creator's own key. `node apple.mjs {step}`; the steps are at the end. Each can be repeated: it
+          // asks first what Apple has and sends only what is different.
+          // Apple's documents: https://developer.apple.com/documentation/appstoreconnectapi (fields checked against its specification 4.6.1)
+          import { createHash, sign } from 'node:crypto';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { Problem, byHand, call, keywordsWithin, main, pages, pictures, remember, say, setOutput, settings, sleep } from './shared.mjs';
+
+          const CONNECT = 'https://appstoreconnect.apple.com';
+          const KEYS = `${CONNECT}/access/integrations/api`;
+          const project = settings;
+
+          /** What Apple answers, in words for the creator. The last rule is Apple's own sentence. */
+          const REFUSALS = [
+            [/REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED|agreement/i, 'Apple has a contract that you have not accepted yet. Sign in, accept it and wait some minutes.', `${CONNECT}/business`],
+            [/PROGRAM_MEMBERSHIP|membership/i, 'Your Apple membership has ended or is not active yet. Renew it, then run this again.', 'https://developer.apple.com/account'],
+            [/app name.*(already|in use|being used|taken)|DUPLICATE\.DIFFERENT_ACCOUNT/is, 'Somebody else already uses this name in the App Store. Choose another name in Studio under "Store page".', null],
+            [/identifier.*not available|bundle ?id.*(taken|not available)/i, 'This App ID belongs to somebody else at Apple. Choose another one in Studio.', null],
+            [/screenshot/i, 'Apple wants pictures of the game in the size 1206 × 2622 or 2622 × 1206. Add them in Studio under "Store page".', null],
+            [/contact(FirstName|LastName|Phone|Email)|review ?detail/i, 'Tell Apple whom they can call about your app: your app → the version → App Review Information.', `${CONNECT}/apps`],
+            [/privacy|dataUsage/i, 'Answer "App Privacy" in App Store Connect and press Publish there.', `${CONNECT}/apps`],
+            [/ageRating/i, 'Apple has new questions about the age rating. Answer them in App Store Connect: your app → App Information.', `${CONNECT}/apps`],
+          ];
+          const reasonsOf = (answer) => {
+            const list = [];
+            for (const error of answer.data?.errors ?? []) {
+              list.push(`${error.code}: ${error.detail || error.title}${error.source?.pointer ? ` (${error.source.pointer})` : ''}`);
+              // When something is missing for the review, each missing thing stands in here.
+              for (const more of Object.values(error.meta?.associatedErrors ?? {}).flat()) list.push(`${more.code}: ${more.detail || more.title}`);
+            }
+            return list.length ? list : [answer.text.slice(0, 400) || `status ${answer.status}`];
+          };
+          function refused(answer, doing) {
+            const reasons = reasonsOf(answer);
+            say(`Apple's answer to "${doing}": ${answer.status}`);
+            for (const reason of reasons) say(`  ${reason}`);
+            const rule = REFUSALS.find(([pattern]) => reasons.some(reason => pattern.test(reason)));
+            if (rule) return new Problem(rule[1], rule[2]);
+            if (answer.status === 401) return new Problem('Apple does not accept this key. Look if the key is still active and if Key ID and Issuer ID in Studio are the right ones.', KEYS);
+            if (answer.status === 403) return new Problem(`Your key may not do this: ${doing}. Make a team key with the access "Admin" and replace the secret APPLE_KEY.`, KEYS);
+            const last = reasons.at(-1);
+            return new Problem(`Apple said no to "${doing}": ${last.slice(last.indexOf(': ') + 2, 320)}`, `${CONNECT}/apps`);
+          }
+
+          // ---- the key ----------------------------------------------------------------------------------------------------------
+          function key() {
+            const text = process.env.APPLE_KEY?.trim();
+            if (!text) throw new Problem('The secret APPLE_KEY is missing. Add it on this page.', pages.secrets);
+            if (!/^-----BEGIN PRIVATE KEY-----[\s\S]+-----END PRIVATE KEY-----$/.test(text)) throw new Problem('APPLE_KEY must be the whole text of the .p8 file, with the lines BEGIN and END. Paste it again.', pages.secrets);
+            const { key: id, issuer } = project().apple ?? {};
+            if (!/^[A-Z0-9]{8,12}$/.test(id ?? '') || !/^[0-9a-f-]{36}$/i.test(issuer ?? '')) throw new Problem('Key ID or Issuer ID is missing. Copy both from Apple\'s page into Studio and send the project again.', KEYS);
+            return { id, issuer, text };
+          }
+          let pass = null;
+          function token() {
+            if (pass && pass.until > Date.now()) return pass.token;
+            const { id, issuer, text } = key(), now = Math.floor(Date.now() / 1000);
+            const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+            const body = `${part({ alg: 'ES256', kid: id, typ: 'JWT' })}.${part({ iss: issuer, iat: now - 10, exp: now + 900, aud: 'appstoreconnect-v1' })}`;
+            try { pass = { token: `${body}.${sign('sha256', Buffer.from(body), { key: text, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`, until: Date.now() + 10 * 60_000 }; }
+            catch { throw new Problem('APPLE_KEY is damaged. Paste the whole text of the .p8 file again.', pages.secrets); }
+            return pass.token;
+          }
+          async function ask(method, path, { doing = 'read', json, fine = [] } = {}) {
+            const url = new URL(path, process.env.APPLE_API);
+            if (url.origin !== new URL(process.env.APPLE_API).origin) throw new Error('A link to another server');
+            const answer = await call(url, { method, json, headers: { authorization: `Bearer ${token()}` } });
+            if (!answer.ok && !fine.includes(answer.status)) throw refused(answer, doing);
+            return answer;
+          }
+          const get = async (path, options) => (await ask('GET', path, options)).data;
+          /** Every page of a list, with what came along in `included`. */
+          async function all(path, options) {
+            const data = [], included = [];
+            for (let next = path; next;) {
+              const answer = await get(next, options);
+              data.push(...(answer?.data ?? [])); included.push(...(answer?.included ?? []));
+              next = answer?.links?.next;
+            }
+            return { data, included };
+          }
+          const ref = (type, id) => ({ data: { type, id } });
+          const create = async (type, attributes, relationships, { doing, version = 'v1', included, fine } = {}) =>
+            (await ask('POST', `/${version}/${type}`, { doing, fine, json: { data: { type, ...(attributes ? { attributes } : {}), relationships }, ...(included ? { included } : {}) } })).data?.data;
+          const change = (type, id, attributes, { doing, version = 'v1', relationships } = {}) =>
+            ask('PATCH', `/${version}/${type}/${id}`, { doing, json: { data: { type, id, ...(attributes ? { attributes } : {}), ...(relationships ? { relationships } : {}) } } });
+          /** Only what is different, or null. */
+          const different = (now, wanted) => {
+            const list = Object.entries(wanted).filter(([name, value]) => value !== undefined && (now?.[name] ?? null) !== value);
+            return list.length ? Object.fromEntries(list) : null;
+          };
+          const until = async (minutes, look) => {
+            for (const end = Date.now() + minutes * 60_000; ;) {
+              const found = await look();
+              if (found) return found;
+              if (Date.now() > end) return null;
+              await sleep(Number(process.env.POLL_SECONDS ?? 30));
+            }
+          };
+
+          let known = null;
+          async function theApp({ missing = false } = {}) {
+            if (known) return known;
+            const { bundle } = project();
+            known = (await get(`/v1/apps?filter[bundleId]=${bundle}`, { doing: 'find your app' })).data.find(entry => entry.attributes.bundleId === bundle) ?? null;
+            if (!known && !missing) throw new Problem(`There is no app with the App ID ${bundle} in App Store Connect yet. Create it there: Apps → + → New App.`, `${CONNECT}/apps`);
+            return known;
+          }
+          const pageOf = (id, place = 'distribution') => `${CONNECT}/apps/${id}/${place}`;
+          /** Apple's page has one main language, chosen when the app was made. Everything we write goes there. */
+          const locale = async () => (await theApp()).attributes.primaryLocale || project().language;
+
+          // ---- key, App ID, app -------------------------------------------------------------------------------------------------
+          async function accepts() { await get('/v1/apps?limit=1', { doing: 'let your key in' }); say('Accepted.'); }
+          async function app() {
+            const { bundle, title } = project();
+            if (await theApp({ missing: true })) { say('Found.'); return; }
+            const there = (await get(`/v1/bundleIds?filter[identifier]=${bundle}`, { doing: 'find your App ID' })).data.some(entry => entry.attributes.identifier === bundle);
+            if (!there) {
+              const name = title.replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/ +/g, ' ').trim() || 'My game';
+              await create('bundleIds', { name, platform: 'IOS', identifier: bundle }, undefined, { doing: 'register your App ID' });
+              say(`Registered the App ID ${bundle}. You can choose it in App Store Connect now.`);
+            }
+            await theApp();
+          }
+
+          // ---- the build --------------------------------------------------------------------------------------------------------
+          async function theBuild() {
+            const { id } = await theApp(), { build } = project();
+            return (await get(`/v1/builds?filter[app]=${id}&filter[version]=${build}&limit=10`, { doing: 'find the build' })).data.find(entry => entry.attributes.version === String(build)) ?? null;
+          }
+          async function theUpload() {
+            const { id } = await theApp(), { build } = project();
+            return (await get(`/v1/apps/${id}/buildUploads?filter[cfBundleVersion]=${build}&sort=-uploadedDate&limit=10`, { doing: 'find the upload' })).data.find(entry => entry.attributes.cfBundleVersion === String(build)) ?? null;
+          }
+          /** Is this build at Apple already? Then it isn't built again, and what goes out is what was tested. */
+          async function find() {
+            const { build } = project();
+            const state = (await theBuild())?.attributes.processingState ?? null, upload = state ? null : (await theUpload())?.attributes.state?.state;
+            const there = Boolean(state) || ['PROCESSING', 'COMPLETE'].includes(upload);
+            if (['FAILED', 'INVALID'].includes(state)) throw new Problem(`Apple could not use build ${build}. Apple's e-mail says why. Make a new version in Studio.`, pageOf((await theApp()).id, 'testflight'));
+            say(there ? `Build ${build} is there. It isn't built again.` : `Build ${build} is new.`);
+            setOutput('uploaded', there ? 'yes' : 'no');
+          }
+          async function ready() {
+            const { build } = project(), where = pageOf((await theApp()).id, 'testflight');
+            let said = '';
+            const found = await until(45, async () => {
+              const entry = await theBuild(), upload = entry ? null : await theUpload(), state = entry?.attributes.processingState ?? upload?.attributes.state?.state ?? 'on its way';
+              if (state !== said) { said = state; say(`Build ${build}: ${state.toLowerCase()}`); }
+              if (['FAILED', 'INVALID'].includes(state)) {
+                for (const error of upload?.attributes.state?.errors ?? []) say(`  ${error.code}: ${error.description}`);
+                throw new Problem(`Apple could not use build ${build}. Apple's e-mail says why.`, where);
+              }
+              return state === 'VALID' ? entry : null;
+            });
+            if (!found) throw new Problem('Apple is still working on your app. Run this again in an hour: nothing is built or sent twice.', pages.run);
+            if (found.attributes.usesNonExemptEncryption == null) await change('builds', found.id, { usesNonExemptEncryption: false }, { doing: 'answer the question about encryption' });
+          }
+          async function testflight() {
+            const { id } = await theApp();
+            const groups = (await all(`/v1/apps/${id}/betaGroups?limit=200`, { doing: 'read the test groups' })).data;
+            const own = groups.find(entry => entry.attributes.isInternalGroup && entry.attributes.hasAccessToAllBuilds);
+            if (own) { say(`The group "${own.attributes.name}" gets every build.`); return; }
+            const group = await create('betaGroups', { name: 'My team', isInternalGroup: true, hasAccessToAllBuilds: true }, { app: ref('apps', id) }, { doing: 'make the test group' });
+            // The owner of the account, who is also the one that started this. Everybody else is invited in App Store Connect.
+            const owner = (await get('/v1/users?filter[roles]=ACCOUNT_HOLDER&limit=1', { fine: [403] }))?.data?.[0]?.attributes;
+            const added = owner && await create('betaTesters', { email: owner.username, firstName: owner.firstName, lastName: owner.lastName }, { betaGroups: { data: [{ type: 'betaGroups', id: group.id }] } }, { fine: [403, 409, 422] });
+            if (added) say('Apple sends you an invitation. Open it on your iPhone with the TestFlight app.');
+            else byHand('testers', 'Add yourself to the test group "My team": your app → TestFlight → My team → Testers → +.', pageOf(id, 'testflight'));
+          }
+
+          // ---- things for sale --------------------------------------------------------------------------------------------------
+          /** Not for sale there: games need a licence of the state. */
+          const LEFT_OUT = ['CHN', 'VNM'];
+          const territories = async () => (await all('/v1/territories?limit=200', { doing: 'read the countries' })).data.map(entry => entry.id).filter(id => !LEFT_OUT.includes(id));
+          const kindOf = (item) => item.again ? 'CONSUMABLE' : 'NON_CONSUMABLE';
+          const SOLD = ['APPROVED', 'DEVELOPER_REMOVED_FROM_SALE', 'REMOVED_FROM_SALE'];
+          const OPEN = ['PREPARE_FOR_SUBMISSION', 'REJECTED', 'DEVELOPER_REJECTED'];
+          const products = async () => (await all(`/v1/apps/${(await theApp()).id}/inAppPurchasesV2?limit=200`, { doing: 'read the things for sale' })).data;
+          const versionsOf = async (id) => (await all(`/v2/inAppPurchases/${id}/versions?limit=50`, { doing: 'read the things for sale' })).data.sort((a, b) => (b.attributes.version ?? 0) - (a.attributes.version ?? 0));
+          async function items() {
+            const { items: list, site } = project(), { id: appId, attributes } = await theApp();
+            if (!list.length) { say('This game sells nothing.'); return; }
+            const spoken = await locale(), there = await products();
+            for (const item of list) {
+              let product = there.find(entry => entry.attributes.productId === item.product);
+              if (!product) {
+                product = await create('inAppPurchases', { name: item.name.slice(0, 64), productId: item.product, inAppPurchaseType: kindOf(item), familySharable: false,
+                  reviewNote: 'Where to find it: the round button in the upper right corner opens the menu. "Restore purchases" is there, too. No account is needed.' }, { app: ref('apps', appId) }, { doing: `make "${item.name}"`, version: 'v2' });
+                say(`New: ${item.name}`);
+              }
+              await itemTexts(item, product.id, spoken);
+              await itemPrice(item, product.id);
+              if (!(await get(`/v2/inAppPurchases/${product.id}/inAppPurchaseAvailability`, { fine: [404] }))?.data) {
+                await create('inAppPurchaseAvailabilities', { availableInNewTerritories: true }, { inAppPurchase: ref('inAppPurchases', product.id), availableTerritories: { data: (await territories()).map(id => ({ type: 'territories', id })) } }, { doing: 'choose the countries' });
+              }
+              if (!(await get(`/v2/inAppPurchases/${product.id}/appStoreReviewScreenshot`, { fine: [404] }))?.data) {
+                const picture = pictures().phone[0];
+                if (!picture) throw new Problem('Apple wants to see where players can buy. Add a picture of the game in Studio under "Store page" and send the project again.');
+                const place = await create('inAppPurchaseAppStoreReviewScreenshots', { fileName: picture.name, fileSize: picture.bytes.length }, { inAppPurchaseV2: ref('inAppPurchases', product.id) }, { doing: 'add the picture for the reviewer' });
+                await sendBytes(place.attributes.uploadOperations, picture.bytes);
+                await change('inAppPurchaseAppStoreReviewScreenshots', place.id, { sourceFileChecksum: createHash('md5').update(picture.bytes).digest('hex'), uploaded: true }, { doing: 'add the picture for the reviewer' });
+              }
+            }
+            // Apple tells Dashpop when it gives money back. Without this, a purchase that was paid back would stay in the player's account.
+            const address = `${site}/api/hooks/apple`;
+            const messages = different(attributes, { subscriptionStatusUrl: address, subscriptionStatusUrlVersion: 'V2', subscriptionStatusUrlForSandbox: address, subscriptionStatusUrlVersionForSandbox: 'V2' });
+            if (messages) await change('apps', appId, messages, { doing: 'save the address for refunds' });
+          }
+          async function itemTexts(item, id, spoken) {
+            const versions = await versionsOf(id), wanted = { name: item.name.slice(0, 30), description: item.text.slice(0, 45) };
+            const textsOf = async (version) => version && (await all(`/v1/inAppPurchaseVersions/${version.id}/localizations?limit=50`)).data.find(entry => entry.attributes.locale === spoken);
+            let version = versions.find(entry => OPEN.includes(entry.attributes.state));
+            const texts = await textsOf(version ?? versions[0]), news = different(texts?.attributes, wanted);
+            if (!news) return;
+            if (!version && versions[0] && !['APPROVED', 'ACCEPTED'].includes(versions[0].attributes.state)) { say(`"${item.name}" is in review. Its new texts wait for the next version.`); return; }
+            const made = !version;
+            version ??= await create('inAppPurchaseVersions', undefined, { inAppPurchase: ref('inAppPurchases', id) }, { doing: `change "${item.name}"` });
+            if (texts && !made) await change('inAppPurchaseLocalizations', texts.id, news, { doing: `save the text of "${item.name}"`, version: 'v2' });
+            else await create('inAppPurchaseLocalizations', { locale: spoken, ...wanted }, { version: ref('inAppPurchaseVersions', version.id) }, { doing: `save the text of "${item.name}"`, version: 'v2' });
+            say(`Texts: ${item.name}`);
+          }
+          /** The price in US dollars; Apple's table does the other countries. */
+          async function itemPrice(item, id) {
+            const wanted = item.usd_cents / 100;
+            let current = null;
+            const schedule = (await get(`/v2/inAppPurchases/${id}/iapPriceSchedule`, { fine: [404] }))?.data;
+            if (schedule) {
+              const prices = await all(`/v1/inAppPurchasePriceSchedules/${schedule.id}/manualPrices?filter[territory]=USA&include=inAppPurchasePricePoint&limit=200`);
+              const now = prices.data.find(entry => !entry.attributes?.endDate) ?? prices.data[0];
+              current = prices.included.find(entry => entry.id === now?.relationships?.inAppPurchasePricePoint?.data?.id)?.attributes.customerPrice ?? null;
+              if (current !== null && Math.abs(Number(current) - wanted) < 0.005) return;
+            }
+            const { point, exact } = nearest((await all(`/v2/inAppPurchases/${id}/pricePoints?filter[territory]=USA&limit=8000`, { doing: 'read Apple\'s prices' })).data, wanted);
+            if (!point) throw new Problem(`Apple has no price near $${wanted.toFixed(2)}. Choose another one in Studio.`);
+            if (current !== null && Number(current) === Number(point.attributes.customerPrice)) return;   // the nearest one is there already
+            await create('inAppPurchasePriceSchedules', undefined, { inAppPurchase: ref('inAppPurchases', id), baseTerritory: ref('territories', 'USA'), manualPrices: { data: [{ type: 'inAppPurchasePrices', id: '${price}' }] } }, {
+              doing: `save the price of "${item.name}"`, included: [{ type: 'inAppPurchasePrices', id: '${price}', attributes: { startDate: null }, relationships: { inAppPurchaseV2: ref('inAppPurchases', id), inAppPurchasePricePoint: ref('inAppPurchasePricePoints', point.id) } }] });
+            say(`Price: ${item.name}, $${point.attributes.customerPrice}${exact ? '' : ` (Apple has no $${wanted.toFixed(2)})`}`);
+          }
+          const nearest = (points, wanted) => {
+            const far = (entry) => Math.abs(Number(entry.attributes.customerPrice) - wanted);
+            const point = points.reduce((best, entry) => !best || far(entry) < far(best) ? entry : best, null);
+            return { point, exact: Boolean(point) && far(point) < 0.005 };
+          };
+          /** Apple says for each part where it goes. These addresses are open for a short time and get no pass. */
+          async function sendBytes(operations, bytes) {
+            for (const part of operations ?? []) {
+              const answer = await call(part.url, { method: part.method, minutes: 5, headers: Object.fromEntries((part.requestHeaders ?? []).map(entry => [entry.name, entry.value])), body: bytes.subarray(part.offset, part.offset + part.length) });
+              if (!answer.ok) throw refused(answer, 'take a picture');
+            }
+          }
+
+          // ---- the version ------------------------------------------------------------------------------------------------------
+          const EDITABLE = ['PREPARE_FOR_SUBMISSION', 'DEVELOPER_REJECTED', 'REJECTED', 'METADATA_REJECTED', 'INVALID_BINARY', 'READY_FOR_REVIEW'];
+          const WAITING = ['WAITING_FOR_REVIEW', 'IN_REVIEW'];
+          const OUT = ['READY_FOR_DISTRIBUTION', 'REPLACED_WITH_NEW_VERSION'];
+          async function versions() {
+            const { data, included } = await all(`/v1/apps/${(await theApp()).id}/appStoreVersions?filter[platform]=IOS&include=build&limit=50`, { doing: 'read the versions' });
+            return data.map(entry => ({ id: entry.id, ...entry.attributes, build: included.find(build => build.type === 'builds' && build.id === entry.relationships?.build?.data?.id) ?? null }));
+          }
+          /**
+           * The version that this run fills, or { sent: true } when this very build is already with Apple or in the store.
+           * Apple has one open version at a time. The first one appears by itself, with the number 1.0.
+           */
+          async function theVersion() {
+            const { version, build } = project(), { id: appId } = await theApp();
+            const list = await versions(), first = !list.some(entry => OUT.includes(entry.appVersionState));
+            const same = list.find(entry => entry.versionString === version), isOurs = (entry) => entry?.build?.attributes.version === String(build);
+            if (same && isOurs(same) && !EDITABLE.includes(same.appVersionState)) return { ...same, sent: true, first };
+            if (same && OUT.includes(same.appVersionState)) throw new Problem(`Version ${version} is already in the App Store. Choose a higher number in Studio.`, pageOf(appId));
+            let open = list.find(entry => !OUT.includes(entry.appVersionState));
+            if (open && WAITING.includes(open.appVersionState)) {
+              say(`Version ${open.versionString} (${open.build?.attributes.version ?? '?'}) is with Apple. Taking it back for the new build.`);
+              for (const entry of (await all(`/v1/reviewSubmissions?filter[app]=${appId}&filter[platform]=IOS&filter[state]=WAITING_FOR_REVIEW,IN_REVIEW`)).data) {
+                await ask('PATCH', `/v1/reviewSubmissions/${entry.id}`, { doing: 'take the older version back', json: { data: { type: 'reviewSubmissions', id: entry.id, attributes: { canceled: true } } } });
+              }
+              open = await until(10, async () => (await versions()).find(entry => entry.id === open.id && EDITABLE.includes(entry.appVersionState)));
+              if (!open) throw new Problem('Apple needs a while to take the older version back. Run this again in an hour.', pageOf(appId));
+            }
+            if (open && !EDITABLE.includes(open.appVersionState)) throw new Problem(`Version ${open.versionString} is on its way into the App Store. Wait until it is there, then run this again.`, pageOf(appId));
+            const buildEntry = await theBuild();
+            if (!buildEntry) throw new Problem(`Build ${build} is not at Apple. Run "test" first.`, pages.run);
+            const { texts, title } = project();
+            const wanted = { versionString: version, releaseType: 'AFTER_APPROVAL', copyright: texts.copyright || open?.copyright || list[0]?.copyright || `${new Date().getUTCFullYear()} ${texts.name || title}` };
+            if (!open) {
+              const made = await create('appStoreVersions', { platform: 'IOS', ...wanted }, { app: ref('apps', appId), build: ref('builds', buildEntry.id) }, { doing: `make version ${version}` });
+              say(`New version ${version}`);
+              return { id: made.id, ...made.attributes, build: buildEntry, first };
+            }
+            const news = different(open, wanted);
+            if (news || !isOurs(open)) {
+              await change('appStoreVersions', open.id, news, { doing: `prepare version ${version}`, ...(isOurs(open) ? {} : { relationships: { build: ref('builds', buildEntry.id) } }) });
+              say(`Version ${version} gets build ${build}.`);
+            }
+            return { ...open, ...wanted, build: buildEntry, first };
+          }
+          const localization = async (version, spoken) => (await all(`/v1/appStoreVersions/${version.id}/appStoreVersionLocalizations?limit=50`, { doing: 'read the texts' })).data.find(entry => entry.attributes.locale === spoken) ?? null;
+
+          // ---- store page -------------------------------------------------------------------------------------------------------
+          /** Studio's categories. Apple has none for arcade games and for learning, so these go to the nearest one. */
+          const CATEGORY = { arcade: 'ACTION', educational: 'FAMILY' };
+          /** Every question Apple asks about the age, with the answer of a Dashpop app where Studio doesn't ask: no ads, no chat, no open web. */
+          const AGE = {
+            ...Object.fromEntries('alcoholTobaccoOrDrugUseOrReferences contests gamblingSimulated gunsOrOtherWeapons horrorOrFearThemes matureOrSuggestiveThemes medicalOrTreatmentInformation profanityOrCrudeHumor sexualContentGraphicAndNudity sexualContentOrNudity violenceCartoonOrFantasy violenceRealistic violenceRealisticProlongedGraphicOrSadistic'.split(' ').map(name => [name, 'NONE'])),
+            ...Object.fromEntries('advertising ageAssurance datingAndRelationships gambling healthOrWellnessTopics lootBox messagingAndChat parentalControls sharedLocation socialMedia socialMediaAgeRestricted unrestrictedWebAccess userGeneratedContent'.split(' ').map(name => [name, false])),
+          };
+          async function page() {
+            const { texts, title } = project(), { id: appId, attributes } = await theApp(), spoken = await locale();
+            const version = await theVersion();
+            if (version.sent) { say(`Version ${version.versionString} is already with Apple. Nothing changed.`); return; }
+            for (const [name, what] of [['description', 'a description'], ['support_url', 'a help page'], ['privacy_url', 'a privacy page']]) {
+              if (!texts[name]) throw new Problem(`The store page needs ${what}. Add it in Studio under "Store page" and send the project again.`);
+            }
+            if (!version.first && !texts.news) throw new Problem('Write what is new in this version, in Studio under "Store page". Apple wants it for every update.');
+            const written = await localization(version, spoken);
+            const wanted = { description: texts.description, keywords: keywordsWithin(texts.keywords ?? '', 100), supportUrl: texts.support_url, ...(version.first ? {} : { whatsNew: texts.news }) };
+            const news = different(written?.attributes, wanted);
+            if (!written) await create('appStoreVersionLocalizations', { locale: spoken, ...wanted }, { appStoreVersion: ref('appStoreVersions', version.id) }, { doing: 'save the texts' });
+            else if (news) await change('appStoreVersionLocalizations', written.id, news, { doing: 'save the texts' });
+            say(`Texts: ${!written || news ? 'changed' : 'unchanged'}`);
+
+            const about = (await all(`/v1/apps/${appId}/appInfos?limit=50`, { doing: 'read the app' })).data.find(entry => !['READY_FOR_DISTRIBUTION', 'REPLACED_WITH_NEW_INFO'].includes(entry.attributes.state));
+            if (about) {
+              const named = (await all(`/v1/appInfos/${about.id}/appInfoLocalizations?limit=50`)).data.find(entry => entry.attributes.locale === spoken);
+              const name = { name: texts.name || title, subtitle: texts.subtitle || undefined, privacyPolicyUrl: texts.privacy_url };
+              const other = different(named?.attributes, name);
+              if (!named) await create('appInfoLocalizations', { locale: spoken, ...name }, { appInfo: ref('appInfos', about.id) }, { doing: 'save the name' });
+              else if (other) await change('appInfoLocalizations', named.id, other, { doing: 'save the name' });
+              const category = texts.category ? `GAMES_${CATEGORY[texts.category] ?? texts.category.toUpperCase()}` : null;
+              const kind = (await get(`/v1/appInfos/${about.id}/primaryCategory`, { fine: [404] }))?.data?.id, sub = (await get(`/v1/appInfos/${about.id}/primarySubcategoryOne`, { fine: [404] }))?.data?.id;
+              if (kind !== 'GAMES' || (category && sub !== category)) {
+                await change('appInfos', about.id, undefined, { doing: 'save the category', relationships: { primaryCategory: ref('appCategories', 'GAMES'), ...(category ? { primarySubcategoryOne: ref('appCategories', category) } : {}) } });
+                say(`Category: ${category ?? 'GAMES'}`);
+              }
+              const age = (await get(`/v1/appInfos/${about.id}/ageRatingDeclaration`, { doing: 'read the age rating' })).data;
+              const answers = different(age.attributes, Object.fromEntries(Object.entries(AGE).map(([question, usual]) => [question, texts.age?.[question] ?? usual])));
+              if (answers) { await change('ageRatingDeclarations', age.id, answers, { doing: 'save the answers about the age' }); say(`Age rating: ${Object.keys(answers).length} answers`); }
+            }
+            if (!attributes.contentRightsDeclaration) {
+              const others = texts.third_party === true;
+              await change('apps', appId, { contentRightsDeclaration: others ? 'USES_THIRD_PARTY_CONTENT' : 'DOES_NOT_USE_THIRD_PARTY_CONTENT' }, { doing: 'answer the question about content of others' });
+              say(`Content of others: ${others ? 'yes, with the rights to it' : 'no'}. You can change it in App Store Connect under App Information.`);
+            }
+          }
+          /** Free, in every country but the two that are left out. Both only when nothing was chosen yet: later it's the creator's choice. */
+          async function price() {
+            const { id: appId } = await theApp();
+            if (!(await get(`/v1/apps/${appId}/appPriceSchedule`, { fine: [404] }))?.data) {
+              const free = (await all(`/v1/apps/${appId}/appPricePoints?filter[territory]=USA&limit=200`, { doing: 'read Apple\'s prices' })).data.find(entry => Number(entry.attributes.customerPrice) === 0);
+              await create('appPriceSchedules', undefined, { app: ref('apps', appId), baseTerritory: ref('territories', 'USA'), manualPrices: { data: [{ type: 'appPrices', id: '${price}' }] } }, {
+                doing: 'make the app free', included: [{ type: 'appPrices', id: '${price}', attributes: { startDate: null }, relationships: { appPricePoint: ref('appPricePoints', free.id) } }] });
+              say('Price: free');
+            } else say('Price: unchanged');
+            if (!(await get(`/v1/apps/${appId}/appAvailabilityV2`, { fine: [404] }))?.data) {
+              const list = await territories();
+              await create('appAvailabilities', { availableInNewTerritories: true }, { app: ref('apps', appId), territoryAvailabilities: { data: list.map(id => ({ type: 'territoryAvailabilities', id: `\${${id}}` })) } }, {
+                doing: 'choose the countries', version: 'v2', included: list.map(id => ({ type: 'territoryAvailabilities', id: `\${${id}}`, attributes: { available: true }, relationships: { territory: ref('territories', id) } })) });
+              say(`Countries: ${list.length}`);
+            } else say('Countries: unchanged');
+          }
+
+          // ---- pictures: Apple's App Asset Library ------------------------------------------------------------------------------
+          async function photos() {
+            const version = await theVersion(), list = pictures().phone.slice(0, 10), { id: appId } = await theApp();
+            if (version.sent) { say('Nothing changed.'); return; }
+            const text = await localization(version, await locale());
+            const group = list.length ? await placeFor(list) : null;
+            const query = `/v1/appStoreVersionLocalizations/${text.id}/placements?filter[placementType]=APP_SCREENSHOT&sort=placementGroupPosition&include=image&limit=200`;
+            const placed = await all(query, { doing: 'read the pictures' });
+            if (!list.length) {
+              if (placed.data.length) { say('Your own pictures in App Store Connect stay.'); return; }
+              throw new Problem('The store page needs at least one picture of the game. Add it in Studio under "Store page" and send the project again.');
+            }
+            const now = placed.data.filter(entry => entry.attributes.placementGroup === group).map(entry => ({ id: entry.id, name: placed.included.find(image => image.id === entry.relationships?.image?.data?.id)?.attributes.referenceName ?? '' }));
+            // The picture's fingerprint is its name in the library: the same picture is sent once and found again.
+            const names = list.map(picture => `dashpop-${picture.sha256.slice(0, 40)}`);
+            if (now.length === names.length && names.every((name, index) => now[index].name === name)) { say(`Pictures: ${list.length}, unchanged`); return; }
+            const library = (await get(`/v1/apps/${appId}/assetLibrary`, { doing: 'open the picture library' })).data.id;
+            const ids = [];
+            for (const [index, picture] of list.entries()) ids.push(await inLibrary(library, picture, names[index]));
+            for (const entry of now.filter(entry => !names.includes(entry.name))) await ask('DELETE', `/v1/appAssetLibraryPlacements/${entry.id}`, { doing: 'take an old picture away', fine: [404] });
+            const order = [];
+            for (const [index, id] of ids.entries()) {
+              order.push(now.find(entry => entry.name === names[index])?.id
+                ?? (await create('appAssetLibraryPlacements', { placementType: 'APP_SCREENSHOT', placementGroup: group }, { image: ref('appAssetLibraryImages', id), appStoreVersionLocalization: ref('appStoreVersionLocalizations', text.id) }, { doing: 'put a picture on the page' })).id);
+            }
+            await create('appAssetLibraryPlacementOrderingRequests', { placementGroup: group }, { orderedPlacements: { data: order.map(id => ({ type: 'appAssetLibraryPlacements', id })) }, appStoreVersionLocalization: ref('appStoreVersionLocalizations', text.id) }, { doing: 'put the pictures in order' });
+            say(`Pictures: ${list.length} on the page`);
+          }
+          /** Which place takes pictures of this size? Apple's own list says it, because new phones bring new sizes. */
+          async function placeFor(list) {
+            const facts = (await get('/v1/appAssetLibraryRefData', { doing: 'read the picture sizes' })).data[0].attributes;
+            const type = facts.placementTypes.find(entry => entry.placementTypeId === 'APP_SCREENSHOT');
+            const phones = new Set(facts.placementProfileGroups.filter(entry => entry.platform === 'IPHONE_APP_STORE').map(entry => entry.placementProfileGroupId));
+            const fits = ({ width, height }, id) => facts.imageSpecs.some(spec => spec.specId === id && width >= spec.dimensions.minWidth && width <= spec.dimensions.maxWidth && height >= spec.dimensions.minHeight && height <= spec.dimensions.maxHeight);
+            const group = type.specMappings.find(entry => phones.has(entry.placementGroupId) && list.every(picture => entry.specs.some(id => fits(picture, id))));
+            if (!group) throw new Problem(`Apple does not take pictures of ${list[0].width} × ${list[0].height}. All must be 1206 × 2622 or 2622 × 1206.`);
+            return group.placementGroupId;
+          }
+          async function inLibrary(library, picture, name) {
+            const old = (await get(`/v1/appAssetLibraries/${library}/images?filter[referenceName]=${name}&limit=50`)).data.filter(entry => entry.attributes.referenceName === name);
+            let image = old.find(entry => !['AWAITING_UPLOAD', 'FAILED', 'ARCHIVED', 'REJECTED'].includes(entry.attributes.state));
+            if (!image) {
+              for (const entry of old.filter(entry => ['AWAITING_UPLOAD', 'FAILED'].includes(entry.attributes.state))) await ask('DELETE', `/v1/appAssetLibraryImages/${entry.id}`, { fine: [404, 409] });
+              image = await create('appAssetLibraryImages', { category: 'APP_SCREENSHOTS_AND_PREVIEWS', fileName: picture.name, fileSize: picture.bytes.length, referenceName: name }, { assetLibrary: ref('appAssetLibraries', library) }, { doing: `take the picture ${picture.name}` });
+              await sendBytes(image.attributes.uploadOperations, picture.bytes);
+              await change('appAssetLibraryImages', image.id, { uploaded: true }, { doing: `take the picture ${picture.name}` });
+            }
+            const done = await until(10, async () => {
+              const { attributes } = (await get(`/v1/appAssetLibraryImages/${image.id}`)).data;
+              if (attributes.state === 'FAILED') throw new Problem(`Apple could not read the picture ${picture.name}: ${attributes.stateDetails?.[0]?.description ?? 'no reason given'}`);
+              return !['AWAITING_UPLOAD', 'UPLOAD_COMPLETE'].includes(attributes.state);
+            });
+            if (!done) throw new Problem('Apple is still working on your pictures. Run this again in some minutes.', pages.run);
+            return image.id;
+          }
+
+          // ---- review -----------------------------------------------------------------------------------------------------------
+          function notes({ texts, items: list, title }) {
+            const lines = [
+              `${texts.name || title} is one game. All of its files are inside the app and it works without internet. No account is needed.`,
+              'It is written in TypeScript and drawn with WebGL; the code inside is minified by the build and nothing in it is hidden.',
+              texts.news ? `New in this version: ${texts.news}` : '',
+              list.length ? `For sale: ${list.map(item => `${item.name} (${item.product})`).join(', ')}. The round button in the upper right corner opens the menu with the shop and "Restore purchases".` : 'Nothing is for sale.',
+              'A player can sign in by e-mail to keep their progress on other devices, and can delete the account from the same menu.',
+            ];
+            let text = lines.filter(Boolean).join('\n\n');
+            while (Buffer.byteLength(text) > 3900) text = text.slice(0, -50);
+            return text;
+          }
+          async function reviewer(version) {
+            const now = (await get(`/v1/appStoreVersions/${version.id}/appStoreReviewDetail`, { fine: [404] }))?.data;
+            const own = project().texts.review ?? {}, full = (entry) => ['contactFirstName', 'contactLastName', 'contactPhone', 'contactEmail'].every(name => entry?.[name]);
+            let contact = full(now?.attributes) ? {} : { contactFirstName: own.first_name, contactLastName: own.last_name, contactPhone: own.phone, contactEmail: own.email };
+            if (Object.keys(contact).length && !full(contact)) {
+              contact = {};
+              for (const older of (await versions()).filter(entry => entry.id !== version.id).slice(0, 3)) {
+                const { attributes } = (await get(`/v1/appStoreVersions/${older.id}/appStoreReviewDetail`, { fine: [404] }))?.data ?? {};
+                if (full(attributes)) { contact = Object.fromEntries(['contactFirstName', 'contactLastName', 'contactPhone', 'contactEmail'].map(name => [name, attributes[name]])); break; }
+              }
+            }
+            const wanted = different(now?.attributes, { ...contact, demoAccountRequired: false, notes: notes(project()) });
+            if (!now) await create('appStoreReviewDetails', wanted, { appStoreVersion: ref('appStoreVersions', version.id) }, { doing: 'write to the reviewer' });
+            else if (wanted) await change('appStoreReviewDetails', now.id, wanted, { doing: 'write to the reviewer' });
+            return full({ ...now?.attributes, ...contact });
+          }
+          async function send() {
+            const { id: appId } = await theApp(), { items: list, build } = project();
+            const version = await theVersion();
+            if (version.sent) { say(`Version ${version.versionString} (${build}) was already sent. Nothing changed.`); return; }
+            const contact = await reviewer(version);
+            const there = await products(), waiting = [], first = [];
+            for (const item of list) {
+              const product = there.find(entry => entry.attributes.productId === item.product);
+              const open = product && (await versionsOf(product.id)).find(entry => ['PREPARE_FOR_SUBMISSION', 'READY_FOR_REVIEW', 'REJECTED', 'DEVELOPER_REJECTED'].includes(entry.attributes.state));
+              if (!open || SOLD.includes(product.attributes.state) && open.attributes.state === 'REJECTED') continue;
+              // The first item of each kind goes with a version, and only by hand: Apple's own rule for its programs.
+              (there.some(entry => entry.attributes.inAppPurchaseType === kindOf(item) && SOLD.includes(entry.attributes.state)) ? waiting : first).push({ item, open });
+            }
+            if (!contact) byHand('reviewer_contact', 'Tell Apple whom they can call about your app: your app → the version → App Review Information → Contact Information.', pageOf(appId));
+            if (first.length) {
+              byHand('first_items', `Apple takes the first things for sale only from you. Everything is prepared: open "${first[0].item.name}" under Monetization → In-App Purchases → Add for Review, choose version ${version.versionString}${first.length > 1 ? ', add the others the same way' : ''}, then press "Submit for Review".`, pageOf(appId));
+            }
+            if (!contact || first.length) { say('Everything is prepared. The last clicks are yours, see above.'); return; }
+
+            const open = (await all(`/v1/reviewSubmissions?filter[app]=${appId}&filter[platform]=IOS&filter[state]=READY_FOR_REVIEW,UNRESOLVED_ISSUES`)).data;
+            const submission = open[0] ?? await create('reviewSubmissions', { platform: 'IOS' }, { app: ref('apps', appId) }, { doing: 'open a review' });
+            const inside = await all(`/v1/reviewSubmissions/${submission.id}/items?include=appStoreVersion,inAppPurchaseVersion&limit=50`);
+            const has = (name, id) => inside.data.some(entry => entry.attributes?.state !== 'REMOVED' && entry.relationships?.[name]?.data?.id === id);
+            for (const entry of inside.data.filter(entry => entry.attributes?.state === 'REJECTED')) await change('reviewSubmissionItems', entry.id, { resolved: true }, { doing: 'answer the reviewer' });
+            if (!has('appStoreVersion', version.id)) await create('reviewSubmissionItems', undefined, { reviewSubmission: ref('reviewSubmissions', submission.id), appStoreVersion: ref('appStoreVersions', version.id) }, { doing: 'add the version to the review' });
+            for (const { item, open: entry } of waiting) {
+              if (!has('inAppPurchaseVersion', entry.id)) await create('reviewSubmissionItems', undefined, { reviewSubmission: ref('reviewSubmissions', submission.id), inAppPurchaseVersion: ref('inAppPurchaseVersions', entry.id) }, { doing: `add "${item.name}" to the review` });
+            }
+            await change('reviewSubmissions', submission.id, { submitted: true }, { doing: 'send the app for review' });
+            say(`Version ${version.versionString} (${build}) is on its way to Apple's review.`);
+          }
+
+          // ---- looking ----------------------------------------------------------------------------------------------------------
+          async function state() {
+            const entry = await theApp({ missing: true });
+            if (!entry) { say('The app is not in App Store Connect yet.'); return; }
+            const appId = entry.id, builds = [];
+            for (const entry of await versions()) {
+              const found = {
+                WAITING_FOR_REVIEW: 'in_review', IN_REVIEW: 'in_review', ACCEPTED: 'in_review', PENDING_DEVELOPER_RELEASE: 'in_review', PENDING_APPLE_RELEASE: 'in_review', PROCESSING_FOR_DISTRIBUTION: 'in_review',
+                WAITING_FOR_EXPORT_COMPLIANCE: 'in_review', REJECTED: 'rejected', METADATA_REJECTED: 'rejected', INVALID_BINARY: 'rejected', READY_FOR_DISTRIBUTION: 'live' }[entry.appVersionState];
+              if (entry.appVersionState === 'PENDING_DEVELOPER_RELEASE') byHand('publish_approved', 'Apple has approved your app. Press "Release this version" in App Store Connect.', pageOf(appId));
+              if (found) builds.push({ build: Number(entry.build?.attributes.version) || null, version: entry.versionString, state: found, url: found === 'live' ? `https://apps.apple.com/app/id${appId}` : pageOf(appId) });
+            }
+            const tested = await all(`/v1/builds?filter[app]=${appId}&sort=-uploadedDate&limit=5&include=preReleaseVersion`, { doing: 'read the builds' });
+            const newest = tested.data.find(entry => entry.attributes.processingState === 'VALID' && !entry.attributes.expired);
+            if (newest && !builds.some(entry => entry.build === Number(newest.attributes.version))) {
+              builds.push({ build: Number(newest.attributes.version), version: tested.included.find(entry => entry.id === newest.relationships?.preReleaseVersion?.data?.id)?.attributes.version ?? null, state: 'in_test', url: pageOf(appId, 'testflight') });
+            }
+            for (const entry of builds) say(`${entry.version ?? '?'} (${entry.build ?? '?'}): ${entry.state}`);
+            if (!builds.length) say('Nothing is in a test or in the store yet.');
+            remember({ asked: true, builds });
+          }
+
+          /** Xcode signs and sends in one command. This reads what it said when it failed. */
+          function explain() {
+            const log = existsSync(process.env.APP_LOG ?? '') ? readFileSync(process.env.APP_LOG, 'utf8') : '';
+            const rule = [
+              [/Cloud signing permission error|does not have permission to (sign|create)|CLOUD_MANAGED/i, 'The Apple key needs the access "Admin", or Apple can not sign with it. Make a new team key and replace the secret APPLE_KEY.', KEYS],
+              [/agreement|PLA Update|license agreement/i, 'Apple has a contract that you have not accepted yet. Sign in, accept it and wait some minutes.', `${CONNECT}/business`],
+              [/No suitable application records|Cannot determine the Apple ID from Bundle ID|app record/i, `There is no app with the App ID ${project().bundle} in App Store Connect yet. Create it there: Apps → + → New App.`, `${CONNECT}/apps`],
+              [/previously been used|already been used|bundle version must be higher|redundant binary/i, 'Apple already has a build with this number. Make a new version in Studio.', `${CONNECT}/apps`],
+              [/train version|closed for new build submissions/i, 'This version is already in the App Store. Choose a higher number in Studio.', `${CONNECT}/apps`],
+              [/SDK version issue|built with the iOS .* SDK/i, 'Apple wants a newer Xcode. Update the build file of your repository.', 'https://developer.apple.com/news/upcoming-requirements/'],
+              [/Unable to authenticate|NOT_AUTHORIZED|invalid.*credentials|401/i, 'Apple does not accept this key. Look if the key is still active and if Key ID and Issuer ID in Studio are the right ones.', KEYS],
+            ].find(([pattern]) => pattern.test(log));
+            const last = log.split('\n').filter(line => /error:/i.test(line)).at(-1)?.replace(/^.*?error:\s*/i, '').slice(0, 300);
+            throw new Problem(rule?.[1] ?? `Xcode could not send the app: ${last ?? 'see the lines above'}`, rule?.[2] ?? pages.run);
+          }
+
+          main(import.meta.url, {
+            'key-there': () => { say(`The key ${key().id} is there.`); }, key: accepts,
+            app, find, ready, testflight, items, page, pictures: photos, price, send, state, explain,
+          });
+          END_OF_FILE
+          cat > report.mjs <<'END_OF_FILE'
+          // Tells Studio how far the app is: `node report.mjs send`. The proof is GitHub's own signature for this repository, so there is
+          // nothing to keep secret. What it sends stands in the log. If Dashpop doesn't answer, the run goes on.
+          import { Problem, call, main, memory, say, settings, sleep } from './shared.mjs';
+
+          /** GitHub signs who speaks, for a few minutes and only for this address. */
+          async function signature(audience) {
+            const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: pass } = process.env;
+            if (!url || !pass) return null;
+            const answer = await call(`${url}${url.includes('?') ? '&' : '?'}audience=${encodeURIComponent(audience)}`, { headers: { authorization: `Bearer ${pass}` } });
+            return answer.data?.value ?? null;
+          }
+          async function post(site, body) {
+            say(`To ${site}: ${JSON.stringify(body)}`);
+            for (let turn = 1; ; turn++) {
+              const pass = await signature(site);
+              if (!pass) { say('GitHub gave no signature. Nothing was sent.'); return null; }
+              const answer = await call(`${site}/api/hooks/store`, { method: 'POST', headers: { authorization: `Bearer ${pass}` }, json: body });
+              if (answer.status === 503 && turn < 3) { await sleep(Number(process.env.POLL_SECONDS ?? 30)); continue; }
+              say(answer.ok ? 'Studio knows.' : answer.status === 404 ? 'Studio does not know this repository. That is fine.' : `Studio answered ${answer.status}.`);
+              return answer.ok ? answer.data : null;
+            }
+          }
+          /** What is left to do by hand, [] for nothing, null for "didn't look at everything": a look alone sees only the reviews. */
+          function leftByHand({ by_hand: list, builds, asked }) {
+            if (list) return list;
+            const newest = (builds ?? []).reduce((best, entry) => (entry.build ?? 0) > (best?.build ?? -1) ? entry : best, null);
+            return asked && (['test', 'publish'].includes(process.env.GOAL) || ['in_review', 'live'].includes(newest?.state)) ? [] : null;
+          }
+          async function send() {
+            try {
+              const { site } = settings(), known = memory(), platform = process.env.PLATFORM;
+              const body = {
+                platform, goal: process.env.GOAL, at: new Date().toISOString(), builds: known.builds ?? [],
+                by_hand: leftByHand(known), problem: known.problem ?? null, ...(known.voided ? { voided: known.voided } : {}),
+              };
+              const answer = await post(site, body);
+              if (platform !== 'android' || !Array.isArray(answer?.ask) || !answer.ask.length || !process.env.GOOGLE_PLAY_KEY) return;
+              const { testPurchases } = await import('./google.mjs');
+              const looked = await testPurchases(answer.ask.filter(entry => typeof entry === 'string').slice(0, 50));
+              await post(site, { platform, goal: process.env.GOAL, at: new Date().toISOString(), builds: [], by_hand: null, problem: null, ...looked });
+            } catch (error) {
+              say(`Studio was not told: ${error.message}`);
+            }
+          }
+
+          /** For the steps in app.yml that are no script of ours: `node report.mjs stop "One sentence." https://…` */
+          const stop = () => { throw new Problem(process.argv[3], process.argv[4] || null); };
+
+          main(import.meta.url, { send, stop });
+          END_OF_FILE
+      - &project
+        name: Get the store page
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: project, path: "${{ runner.temp }}/project" }
+
+      - name: Your Google key is there
+        if: env.PLATFORM == 'android'
+        env: &google { GOOGLE_PLAY_KEY: "${{ secrets.GOOGLE_PLAY_KEY }}" }
+        run: node "$TOOLS/google.mjs" key-there 'Your Google key is there'
+      - name: Google accepts your key
+        if: env.PLATFORM == 'android'
+        env: *google
+        run: node "$TOOLS/google.mjs" key 'Google accepts your key'
+      - name: Google knows your app
+        if: env.PLATFORM == 'android'
+        env: *google
+        run: node "$TOOLS/google.mjs" app 'Google knows your app'
+      - name: Your upload password is there
+        if: env.PLATFORM == 'android' && env.GOAL != 'refund'
+        env: { STEP: Your upload password is there, UPLOAD_PASSWORD: "${{ secrets.UPLOAD_PASSWORD }}" }
+        run: |
+          page="https://github.com/$GITHUB_REPOSITORY/settings/secrets/actions"
+          [ -n "$UPLOAD_PASSWORD" ] || node "$TOOLS/report.mjs" stop 'The secret UPLOAD_PASSWORD is missing. Studio makes one for you: copy it, and keep it somewhere safe, too.' "$page"
+          [ "${#UPLOAD_PASSWORD}" -ge 12 ] || node "$TOOLS/report.mjs" stop 'UPLOAD_PASSWORD is too short. Take the one that Studio makes for you.' "$page"
+          echo There.
+      - name: Look for this build at Google
+        id: google
+        if: env.PLATFORM == 'android' && (env.GOAL == 'test' || env.GOAL == 'publish')
+        env: *google
+        run: node "$TOOLS/google.mjs" find 'Look for this build at Google'
+      - name: Ask Google how far your app is
+        if: env.PLATFORM == 'android' && env.GOAL == 'check'
+        env: *google
+        run: node "$TOOLS/google.mjs" state 'Ask Google how far your app is'
+
+      - name: Your Apple key is there
+        if: env.PLATFORM == 'ios'
+        env: &apple { APPLE_KEY: "${{ secrets.APPLE_KEY }}" }
+        run: node "$TOOLS/apple.mjs" key-there 'Your Apple key is there'
+      - name: Apple accepts your key
+        if: env.PLATFORM == 'ios'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" key 'Apple accepts your key'
+      - name: Your app is in App Store Connect
+        if: env.PLATFORM == 'ios'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" app 'Your app is in App Store Connect'
+      - name: Look for this build at Apple
+        id: apple
+        if: env.PLATFORM == 'ios' && (env.GOAL == 'test' || env.GOAL == 'publish')
+        env: *apple
+        run: node "$TOOLS/apple.mjs" find 'Look for this build at Apple'
+      - name: Ask Apple how far your app is
+        if: env.PLATFORM == 'ios' && env.GOAL == 'check'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" state 'Ask Apple how far your app is'
+
+      - name: Tell Studio
+        if: failure() || (success() && env.GOAL == 'check')
+        env: *google
+        run: node "$TOOLS/report.mjs" send
+
+  # Has your files and no key.
+  build:
+    name: Build
+    needs: [prepare, keys]
+    if: "!cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.goal == 'try' || (needs.keys.result == 'success' && needs.keys.outputs.uploaded == 'no'))"
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    timeout-minutes: 40
+    permissions: { contents: read }
+    env: *run
+    steps:
+      - name: Get your project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Get the game's files
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ needs.prepare.outputs.tag }}" }
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern game.zip --dir "$RUNNER_TEMP"
+      - name: The game's files are complete
+        env: { SHA256: "${{ needs.prepare.outputs.sha256 }}" }
+        run: |
+          echo "$SHA256  $RUNNER_TEMP/game.zip" | shasum -a 256 -c -
+          mkdir -p "$PLATFORM/web"
+          unzip -q -o "$RUNNER_TEMP/game.zip" -d "$PLATFORM/web"
+          test -f "$PLATFORM/web/files/index.html"
+
+      - name: Get Java
+        if: env.PLATFORM == 'android'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: '17' }
+      - name: Get Gradle
+        if: env.PLATFORM == 'android'
+        env: { GRADLE: "${{ needs.prepare.outputs.gradle }}", SHA256: "${{ needs.prepare.outputs.gradle_sha256 }}" }
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" "https://services.gradle.org/distributions/gradle-$GRADLE-bin.zip"
+          echo "$SHA256  $RUNNER_TEMP/gradle.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-$GRADLE/bin" >> "$GITHUB_PATH"
+      - name: Build the app for your Android phone
+        if: env.PLATFORM == 'android' && env.GOAL == 'try'
+        working-directory: android
+        run: |
+          gradle :app:assembleTry -PappVersion="$VERSION" -PappBuild="$BUILD" --no-daemon --console=plain
+          cp app/build/outputs/apk/try/app-try.apk "$RUNNER_TEMP/try.apk"
+      - name: Build the app for Google Play
+        if: env.PLATFORM == 'android' && env.GOAL != 'try'
+        working-directory: android
+        run: |
+          gradle :app:bundleRelease -PappVersion="$VERSION" -PappBuild="$BUILD" --no-daemon --console=plain
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/unsigned.aab"
+
+      - name: Build the iPhone app to see if it works
+        if: env.PLATFORM == 'ios' && env.GOAL == 'try'
+        working-directory: ios
+        env: &xcode { DEVELOPER_DIR: "${{ format('/Applications/Xcode_{0}.app/Contents/Developer', needs.prepare.outputs.xcode) }}" }
+        run: |
+          xcodebuild build -quiet -project Game.xcodeproj -scheme Game -configuration Release -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/derived" MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Build the app for the iPhone
+        if: env.PLATFORM == 'ios' && env.GOAL != 'try'
+        working-directory: ios
+        env: *xcode
+        run: |
+          xcodebuild archive -quiet -project Game.xcodeproj -scheme Game -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Game.xcarchive" -derivedDataPath "$RUNNER_TEMP/derived" MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          # In a tar, because an artifact loses links and which files are programs.
+          tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/unsigned.tar" Game.xcarchive
+
+      - name: Keep the app for your phone
+        if: env.PLATFORM == 'android' && env.GOAL == 'try'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { path: "${{ runner.temp }}/try.apk", archive: false, retention-days: 3, if-no-files-found: error, overwrite: true }
+      - name: Keep the app for the next step
+        if: env.GOAL != 'try'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { path: "${{ runner.temp }}/unsigned.*", archive: false, retention-days: 1, if-no-files-found: error, overwrite: true }
+
+  # Has your key and no file of this repository but the finished app, which it only signs.
+  sign:
+    name: Sign
+    needs: [prepare, keys, build]
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.goal != 'try'
+    runs-on: ${{ needs.prepare.outputs.runner }}
+    timeout-minutes: 30
+    permissions: { contents: write, id-token: write }   # contents: your upload key is kept, locked with your password, in the release "upload-key"
+    env: *run
+    steps:
+      - *tools
+      - *project
+      - name: Get the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "${{ needs.prepare.outputs.platform == 'ios' && 'unsigned.tar' || 'unsigned.aab' }}", path: "${{ runner.temp }}/in" }
+
+      - name: Get your upload key
+        if: env.PLATFORM == 'android'
+        env: { STEP: Get your upload key, UPLOAD_PASSWORD: "${{ secrets.UPLOAD_PASSWORD }}", GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+        run: |
+          stop() { node "$TOOLS/report.mjs" stop "$1" "$2"; exit 1; }
+          key="$RUNNER_TEMP/upload-key.p12" certificate="$RUNNER_TEMP/upload-certificate.pem"
+          store=(-keystore "$key" -storetype PKCS12 -storepass:env UPLOAD_PASSWORD -alias upload)
+          # A new key only when GitHub says for sure that there is none: Google accepts no other than the first.
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/upload-key" > "$RUNNER_TEMP/release.json" 2> "$RUNNER_TEMP/answer"; then
+            kept=$(jq '[.assets[] | select(.name == "upload-key.p12" and .state == "uploaded")] | length' "$RUNNER_TEMP/release.json") release=yes
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/answer"; then kept=0 release=no
+          else cat "$RUNNER_TEMP/answer"; stop 'GitHub did not give out your upload key. Run it again in a few minutes.' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; fi
+          if [ "$kept" -gt 0 ]; then
+            gh release download upload-key --pattern upload-key.p12 --output "$key" --clobber
+            keytool -list "${store[@]}" > /dev/null 2>&1 || stop 'UPLOAD_PASSWORD is not the password that your upload key was made with. Put the first one back.' "https://github.com/$GITHUB_REPOSITORY/settings/secrets/actions"
+            echo 'Found, and your password opens it.'
+          else
+            keytool -genkeypair -noprompt "${store[@]}" -keyalg RSA -keysize 4096 -validity 10000 -dname 'CN=Upload key'
+            keytool -exportcert -rfc "${store[@]}" -file "$certificate"
+            if [ "$release" = no ]; then
+              gh release create upload-key --target main --latest=false --title 'Upload key' \
+                --notes 'The key that signs your app for Google Play, locked with your UPLOAD_PASSWORD. Never delete it. `upload-certificate.pem` is its public part: Google asks for one when you need a new key.' "$key" "$certificate"
+            else gh release upload upload-key "$key" "$certificate" --clobber; fi
+            echo 'New. It is kept in the release "upload-key" of this repository.'
+          fi
+      - name: Sign the app with your key
+        if: env.PLATFORM == 'android'
+        env: { UPLOAD_PASSWORD: "${{ secrets.UPLOAD_PASSWORD }}" }
+        run: |
+          jarsigner -keystore "$RUNNER_TEMP/upload-key.p12" -storetype PKCS12 -storepass:env UPLOAD_PASSWORD -sigalg SHA256withRSA -digestalg SHA-256 \
+            -signedjar "$RUNNER_TEMP/app.aab" "$RUNNER_TEMP/in/unsigned.aab" upload > "$RUNNER_TEMP/sign.log" || { tail -n 20 "$RUNNER_TEMP/sign.log"; exit 1; }
+          jarsigner -verify "$RUNNER_TEMP/app.aab" | grep 'jar verified'
+          rm "$RUNNER_TEMP/upload-key.p12"
+      - name: Keep the signed app
+        if: env.PLATFORM == 'android'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { path: "${{ runner.temp }}/app.aab", archive: false, retention-days: 30, if-no-files-found: error, overwrite: true }
+
+      - name: Sign the app and send it to Apple
+        if: env.PLATFORM == 'ios'
+        env:
+          STEP: Sign the app and send it to Apple
+          DEVELOPER_DIR: ${{ format('/Applications/Xcode_{0}.app/Contents/Developer', needs.prepare.outputs.xcode) }}
+          APPLE_KEY: ${{ secrets.APPLE_KEY }}
+          KEY_ID: ${{ needs.prepare.outputs.apple_key }}
+          ISSUER: ${{ needs.prepare.outputs.apple_issuer }}
+          TEAM: ${{ needs.prepare.outputs.apple_team }}
+          APP_LOG: ${{ runner.temp }}/xcode.log
+        run: |
+          [ -n "$TEAM" ] || { node "$TOOLS/report.mjs" stop 'Your Apple team is missing. Copy the Team ID from Apple into Studio and send the project again.' https://developer.apple.com/account; exit 1; }
+          cd "$RUNNER_TEMP"
+          tar -xf in/unsigned.tar
+          key="$RUNNER_TEMP/AuthKey_$KEY_ID.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$APPLE_KEY" > "$key")
+          options=ExportOptions.plist
+          plutil -create xml1 $options
+          plutil -insert method -string app-store-connect $options
+          plutil -insert destination -string upload $options
+          plutil -insert signingStyle -string automatic $options
+          plutil -insert teamID -string "$TEAM" $options
+          plutil -insert manageAppVersionAndBuildNumber -bool NO $options
+          plutil -insert uploadSymbols -bool YES $options
+          if ! xcodebuild -exportArchive -archivePath Game.xcarchive -exportPath export -exportOptionsPlist $options -allowProvisioningUpdates \
+            -authenticationKeyPath "$key" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" > "$APP_LOG" 2>&1; then
+            tail -n 60 "$APP_LOG"
+            node "$TOOLS/apple.mjs" explain
+          fi
+          tail -n 5 "$APP_LOG"
+
+      - name: Tell Studio
+        if: failure()
+        run: node "$TOOLS/report.mjs" send
+
+  # The store page, the things for sale and the review. Your key, and texts and pictures as data.
+  store:
+    name: Store
+    needs: [prepare, keys, sign]
+    if: "!cancelled() && github.ref == 'refs/heads/main' && (needs.prepare.outputs.goal == 'test' || needs.prepare.outputs.goal == 'publish') && needs.keys.result == 'success' && (needs.keys.outputs.uploaded == 'yes' || needs.sign.result == 'success')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: { id-token: write }
+    env: *run
+    steps:
+      - *tools
+      - *project
+      - name: Get the signed app
+        if: env.PLATFORM == 'android' && needs.keys.outputs.uploaded == 'no'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: app.aab, path: "${{ runner.temp }}/in" }
+
+      - name: Send the app to Google
+        if: env.PLATFORM == 'android' && (env.GOAL == 'test' || needs.keys.outputs.uploaded == 'no')
+        env: { GOOGLE_PLAY_KEY: "${{ secrets.GOOGLE_PLAY_KEY }}", APP_FILE: "${{ runner.temp }}/in/app.aab" }
+        run: node "$TOOLS/google.mjs" upload 'Send the app to Google'
+      - name: Things for sale at Google
+        if: env.PLATFORM == 'android' && env.SELLS == 'yes'
+        env: *google
+        run: node "$TOOLS/google.mjs" items 'Things for sale at Google'
+      - name: Privacy answers for Google
+        if: env.PLATFORM == 'android' && env.GOAL == 'publish'
+        env: *google
+        run: node "$TOOLS/google.mjs" privacy 'Privacy answers for Google'
+      - name: Store page and pictures at Google
+        if: env.PLATFORM == 'android' && env.GOAL == 'publish'
+        env: *google
+        run: node "$TOOLS/google.mjs" page 'Store page and pictures at Google'
+      - name: Send for review at Google
+        if: env.PLATFORM == 'android' && env.GOAL == 'publish'
+        env: *google
+        run: node "$TOOLS/google.mjs" send 'Send for review at Google'
+      - name: Ask Google how far your app is
+        if: env.PLATFORM == 'android'
+        env: *google
+        run: node "$TOOLS/google.mjs" state 'Ask Google how far your app is'
+
+      - name: Wait until Apple has read the app
+        if: env.PLATFORM == 'ios'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" ready 'Wait until Apple has read the app'
+      - name: TestFlight for you
+        if: env.PLATFORM == 'ios'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" testflight 'TestFlight for you'
+      - name: Things for sale at Apple
+        if: env.PLATFORM == 'ios' && env.SELLS == 'yes'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" items 'Things for sale at Apple'
+      - name: Store page at Apple
+        if: env.PLATFORM == 'ios' && env.GOAL == 'publish'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" page 'Store page at Apple'
+      - name: Pictures at Apple
+        if: env.PLATFORM == 'ios' && env.GOAL == 'publish'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" pictures 'Pictures at Apple'
+      - name: Price and countries at Apple
+        if: env.PLATFORM == 'ios' && env.GOAL == 'publish'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" price 'Price and countries at Apple'
+      - name: Send for review at Apple
+        if: env.PLATFORM == 'ios' && env.GOAL == 'publish'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" send 'Send for review at Apple'
+      - name: Ask Apple how far your app is
+        if: env.PLATFORM == 'ios'
+        env: *apple
+        run: node "$TOOLS/apple.mjs" state 'Ask Apple how far your app is'
+
+      - name: Tell Studio
+        if: "!cancelled()"
+        env: *google
+        run: node "$TOOLS/report.mjs" send
+
+  refund:
+    name: Refund
+    needs: [prepare, keys]
+    if: github.ref == 'refs/heads/main' && needs.prepare.outputs.goal == 'refund'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: { id-token: write }
+    env: *run
+    steps:
+      - *tools
+      - *project
+      - name: Give the money back
+        env: *google
+        run: node "$TOOLS/google.mjs" refund 'Give the money back'
+      - name: Tell Studio
+        if: "!cancelled()"
+        env: *google
+        run: node "$TOOLS/report.mjs" send
