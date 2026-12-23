@@ -42,7 +42,8 @@ Everything here keeps working without us. *Actions → App → Run workflow*, th
   or TestFlight), **publish** (the public store), **refund** (gives one purchase at Google back)
 - a version like `1.2`, and a build number higher than every one before
 
-Before that, change `dashpop.json` and `store/texts.json` by hand. For new game files, put your own `game.zip` into a new release and write its
+Before that, change `dashpop.json` and `store/texts.json` by hand. For Apple, `"third_party"` in `store/texts.json` must be `true`
+when something in your game belongs to someone else and you may use it, otherwise `false`. For new game files, put your own `game.zip` into a new release and write its
 tag and its SHA-256 checksum into `dashpop.json` under `zip`. Running something twice is safe: nothing is sent or sold twice.
 
 To build on your own computer: unpack `game.zip` into `android/web` or `ios/web`. Then run `gradle :app:assembleTry` in `android/`, or open

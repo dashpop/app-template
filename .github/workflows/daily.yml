@@ -909,6 +909,9 @@ jobs:
               if (!texts[name]) throw new Problem(`The store page needs ${what}. Add it in Studio under "Store page" and send the project again.`);
             }
             if (!version.first && !texts.news) throw new Problem('Write what is new in this version, in Studio under "Store page". Apple wants it for every update.');
+            // The creator says this to Apple in their own name, so nobody guesses it.
+            const rights = texts.third_party === true ? 'USES_THIRD_PARTY_CONTENT' : texts.third_party === false ? 'DOES_NOT_USE_THIRD_PARTY_CONTENT' : null;
+            if (!rights && !attributes.contentRightsDeclaration) throw new Problem('Apple asks if anything in your game belongs to someone else. Answer that in Studio under "Store page" and send the project again.');
             const written = await localization(version, spoken);
             const wanted = { description: texts.description, keywords: keywordsWithin(texts.keywords ?? '', 100), supportUrl: texts.support_url, ...(version.first ? {} : { whatsNew: texts.news }) };
             const news = different(written?.attributes, wanted);
@@ -933,10 +936,9 @@ jobs:
               const answers = different(age.attributes, Object.fromEntries(Object.entries(AGE).map(([question, usual]) => [question, texts.age?.[question] ?? usual])));
               if (answers) { await change('ageRatingDeclarations', age.id, answers, { doing: 'save the answers about the age' }); say(`Age rating: ${Object.keys(answers).length} answers`); }
             }
-            if (!attributes.contentRightsDeclaration) {
-              const others = texts.third_party === true;
-              await change('apps', appId, { contentRightsDeclaration: others ? 'USES_THIRD_PARTY_CONTENT' : 'DOES_NOT_USE_THIRD_PARTY_CONTENT' }, { doing: 'answer the question about content of others' });
-              say(`Content of others: ${others ? 'yes, with the rights to it' : 'no'}. You can change it in App Store Connect under App Information.`);
+            if (rights && attributes.contentRightsDeclaration !== rights) {
+              await change('apps', appId, { contentRightsDeclaration: rights }, { doing: 'answer the question about content of others' });
+              say(`Content of others: ${texts.third_party ? 'yes, with the rights to it' : 'no'}`);
             }
           }
           /** Free, in every country but the two that are left out. Both only when nothing was chosen yet: later it's the creator's choice. */
@@ -1020,6 +1022,7 @@ jobs:
               texts.news ? `New in this version: ${texts.news}` : '',
               list.length ? `For sale: ${list.map(item => `${item.name} (${item.product})`).join(', ')}. The round button in the upper right corner opens the menu with the shop and "Restore purchases".` : 'Nothing is for sale.',
               'A player can sign in by e-mail to keep their progress on other devices, and can delete the account from the same menu.',
+              texts.review?.notes ?? '',
             ];
             let text = lines.filter(Boolean).join('\n\n');
             while (Buffer.byteLength(text) > 3900) text = text.slice(0, -50);
